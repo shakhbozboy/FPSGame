@@ -54,3 +54,17 @@ servers re-register on their next heartbeat.
 ```
 cargo test
 ```
+
+## Deploy (Linux server)
+
+One-time setup, as root: `bash deploy/setup-server.sh`. It installs the `fps-backend`
+systemd service and opens TCP 8080.
+
+To update the server to the latest code on GitHub, as root:
+
+```
+bash Backend/update.sh
+```
+
+It pulls, runs clippy and the tests, builds, restarts the service and checks `/health`.
+If the new version is unhealthy, the previous one is restored. Logs: `journalctl -u fps-backend -f`.
