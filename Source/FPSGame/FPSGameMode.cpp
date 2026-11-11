@@ -114,17 +114,63 @@ void AFPSGameMode::OnPlayerDied(AController* PlayerController, AController* Kill
 	}
 	UE_LOG(LogTemp, Warning, TEXT("[NET] %s killed by %s"), VictimPS ? *VictimPS->GetPlayerName() : TEXT("?"), KillerPS ? *KillerPS->GetPlayerName() : TEXT("world"));
 
-	FTimerHandle Handle;
-	TWeakObjectPtr<AController> Weak(PlayerController);
-	GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, Weak]()
+	// No individual respawn: dead players wait until one team is wiped out, then everyone respawns.
+	const int32 Wiped = FindWipedTeam();
+	if (Wiped >= 0 && !bRoundEnding)
 	{
-		if (AController* C = Weak.Get())
+		bRoundEnding = true;
+		UE_LOG(LogTemp, Warning, TEXT("[ROUND] round %d over: team %s eliminated, next round in %.0fs"), RoundNumber, Wiped == 0 ? TEXT("A") : TEXT("B"), RoundRestartDelay);
+		FTimerHandle Handle;
+		GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateUObject(this, &AFPSGameMode::StartNextRound), RoundRestartDelay, false);
+	}
+}
+
+int32 AFPSGameMode::FindWipedTeam() const
+{
+	int32 Members[2] = { 0, 0 };
+	int32 Alive[2] = { 0, 0 };
+	for (APlayerState* PSBase : GameState->PlayerArray)
+	{
+		const AFPSPlayerState* PS = Cast<AFPSPlayerState>(PSBase);
+		if (!PS || PS->Team < 0 || PS->Team > 1)
 		{
-			if (APawn* Old = C->GetPawn())
-			{
-				Old->Destroy();
-			}
-			RestartPlayer(C);
+			continue;
 		}
-	}), 3.f, false);
+		Members[PS->Team]++;
+		const AFPSCharacter* Char = Cast<AFPSCharacter>(PS->GetPawn());
+		if (Char && !Char->IsDead())
+		{
+			Alive[PS->Team]++;
+		}
+	}
+	for (int32 Team = 0; Team < 2; ++Team)
+	{
+		if (Members[Team] > 0 && Alive[Team] == 0)
+		{
+			return Team;
+		}
+	}
+	return -1;
+}
+
+void AFPSGameMode::StartNextRound()
+{
+	bRoundEnding = false;
+	RoundNumber++;
+	UE_LOG(LogTemp, Warning, TEXT("[ROUND] round %d start"), RoundNumber);
+	// Everyone, alive or dead, goes back to their team's spawn with a fresh pawn.
+	for (FConstControllerIterator It = GetWorld()->GetControllerIterator(); It; ++It)
+	{
+		AController* C = It->Get();
+		if (!C || !C->GetPlayerState<AFPSPlayerState>())
+		{
+			continue;
+		}
+		if (APawn* Old = C->GetPawn())
+		{
+			C->UnPossess();
+			Old->Destroy();
+		}
+		RestartPlayer(C);
+	}
 }

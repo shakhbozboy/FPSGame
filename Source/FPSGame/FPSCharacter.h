@@ -21,6 +21,8 @@ class FPSGAME_API AFPSCharacter : public ACharacter
 public:
 	AFPSCharacter();
 
+	bool IsDead() const { return bPlayerDead; }
+
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 	virtual void NotifyControllerChanged() override;
 

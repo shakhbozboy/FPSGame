@@ -25,4 +25,17 @@ public:
 	// Distance from the map's player start to each team's spawn line (cm).
 	UPROPERTY(EditDefaultsOnly, Category = "Team")
 	float TeamSpawnDistance = 1200.f;
+
+	// Seconds between a team being wiped out and the next round starting.
+	UPROPERTY(EditDefaultsOnly, Category = "Team")
+	float RoundRestartDelay = 3.f;
+
+private:
+	// True while waiting for the next round, so a second death doesn't schedule it twice.
+	bool bRoundEnding = false;
+	int32 RoundNumber = 1;
+
+	// A team with players in it that has nobody alive, or -1.
+	int32 FindWipedTeam() const;
+	void StartNextRound();
 };
