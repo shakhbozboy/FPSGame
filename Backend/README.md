@@ -1,0 +1,56 @@
+# FPSBackend
+
+Server browser and matchmaking service for FPSGame, written in Rust (axum + tokio).
+It does not run matches: the matches themselves are Unreal game servers
+(`StartServer.bat` in the game project, or a player typing `Host`). This service only
+keeps track of which servers exist and sends players to them.
+
+## Run
+
+```
+StartBackend.bat
+```
+
+or `cargo run --release`. It listens on `0.0.0.0:8080`; allow TCP 8080 in the firewall
+if game servers or players are on other PCs.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FPS_BACKEND_ADDR` | `0.0.0.0:8080` | Address to listen on |
+| `FPS_MIN_MATCH` | `2` | Players in the queue before a match is made |
+| `FPS_FILL_AFTER_SECS` | `10` | After this wait, a lone player is put into any server with room |
+
+## How the game uses it
+
+- Game servers (dedicated or a player's `Host`) register on start and send a heartbeat every
+  5 s with their player count. A server that misses heartbeats for 15 s disappears.
+  Start the game with `-Backend=http://<backend-ip>:8080` (default `http://127.0.0.1:8080`),
+  `-ServerName=...`, and `-PublicAddress=...` if players must use a different IP than the one
+  the backend sees.
+- Players, in the game console:
+  - `Servers` lists running servers on the HUD, then `JoinServer 1` joins the first one.
+  - `FindMatch` queues; once enough players are waiting you are sent to the fullest server
+    that still has room. `CancelMatch` leaves the queue.
+
+## API
+
+| Method | Path | Body | Result |
+|---|---|---|---|
+| GET | `/health` | | `{ok, servers, queue}` |
+| GET | `/servers` | | list of servers |
+| POST | `/servers/register` | `{name, port, map?, max_players?, address?}` | `{id, token, heartbeat_secs}` |
+| POST | `/servers/{id}/heartbeat` | `{token, players}` | 204; 404 = register again; 403 = bad token |
+| POST | `/servers/{id}/unregister` | `{token}` | 204 |
+| POST | `/matchmaking/queue` | `{player_name}` | `{ticket, poll_secs}` |
+| GET | `/matchmaking/{ticket}` | | `{status:"waiting", position, waited_secs}` or `{status:"matched", address, server_name}` |
+| DELETE | `/matchmaking/{ticket}` | | 204 |
+
+Matched players get a slot reserved on the server for 30 s. Tickets that stop being
+polled for 30 s are dropped. State is in memory: restarting the backend clears it, and
+servers re-register on their next heartbeat.
+
+## Test
+
+```
+cargo test
+```

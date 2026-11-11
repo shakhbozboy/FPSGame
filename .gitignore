@@ -8,6 +8,9 @@ Packaged/
 */Binaries/
 */Intermediate/
 
+# Rust backend build output
+Backend/target/
+
 # IDE
 .vs/
 .vscode/
