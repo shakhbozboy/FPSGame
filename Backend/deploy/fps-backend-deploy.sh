@@ -2,8 +2,7 @@
 # Installs a new fps-backend binary read from stdin, restarts the service and checks /health.
 # If the new version is unhealthy, the previous one is put back.
 # Usage: fps-backend-deploy [git-sha] < fps-backend
-# Installed as /usr/local/bin/fps-backend-deploy; CI reaches it through the deploy user's
-# forced SSH command.
+# Installed as /usr/local/bin/fps-backend-deploy; Backend/update.sh calls it.
 set -euo pipefail
 
 APP=/opt/fps-backend
