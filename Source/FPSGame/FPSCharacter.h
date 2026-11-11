@@ -413,6 +413,14 @@ protected:
 	UFUNCTION()
 	void OnRep_PlayerDead();
 
+	// Direction (and strength) of the killing hit, so every machine throws the ragdoll the same way.
+	UPROPERTY(Replicated)
+	FVector_NetQuantize10 DeathImpulse = FVector::ZeroVector;
+
+	// Body goes limp and falls, the gun drops, and the owner's view moves out to watch.
+	void StartRagdoll();
+	bool bRagdolled = false;
+
 	UFUNCTION()
 	void OnRep_Health(float OldHealth);
 

@@ -6,6 +6,8 @@
 #include "Net/UnrealNetwork.h"
 #include "Components/StaticMeshComponent.h"
 #include "Kismet/GameplayStatics.h"
+#include "Engine/DamageEvents.h"
+#include "PhysicsEngine/PhysicsAsset.h"
 #include "FPSTargetDummy.h"
 #include "EngineUtils.h"
 #include "Engine/StaticMeshActor.h"
@@ -196,6 +198,17 @@ void AFPSCharacter::BeginPlay()
 		At(20.f, [this]() { if (CurrentWeapon) { CurrentWeapon->SetGrenadeButton(true, false); } UE_LOG(LogTemp, Warning, TEXT("[NET] test grenade")); });
 	}
 
+	if (FParse::Param(FCommandLine::Get(), TEXT("DeathTest")) && HasAuthority())
+	{
+		FTimerHandle DeathHandle;
+		GetWorldTimerManager().SetTimer(DeathHandle, FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			FHitResult Hit;
+			Hit.ImpactPoint = GetActorLocation() + FVector(0.f, 0.f, 40.f);
+			UGameplayStatics::ApplyPointDamage(this, 120.f, GetActorForwardVector(), Hit, nullptr, this, UDamageType::StaticClass());
+		}), 6.f, false);
+	}
+
 	if (FParse::Param(FCommandLine::Get(), TEXT("GunAngleLog")))
 	{
 		FTimerHandle AngleHandle;
@@ -250,7 +263,7 @@ void AFPSCharacter::BeginPlay()
 
 void AFPSCharacter::EquipSlot(int32 Slot)
 {
-	if (!Weapons.IsValidIndex(Slot) || Slot == CurrentSlot)
+	if (!Weapons.IsValidIndex(Slot) || Slot == CurrentSlot || bPlayerDead)
 	{
 		return;
 	}
@@ -1027,6 +1040,10 @@ void AFPSCharacter::StopJump()
 
 void AFPSCharacter::StartFire()
 {
+	if (bPlayerDead)
+	{
+		return;
+	}
 	if (CurrentWeapon && CurrentWeapon->IsThrowable())
 	{
 		CurrentWeapon->SetGrenadeButton(true, true);
@@ -1089,10 +1106,16 @@ float AFPSCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEv
 		{
 			CurrentWeapon->StopFire();
 		}
-		DetachFromControllerPendingDestroy();
-		GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		GetCharacterMovement()->DisableMovement();
+		// Push the body away from the shot (point damage), or away from the blast (grenade).
+		FVector HitDirection = DamageCauser ? (GetActorLocation() - DamageCauser->GetActorLocation()).GetSafeNormal() : -GetActorForwardVector();
+		if (DamageEvent.IsOfType(FPointDamageEvent::ClassID))
+		{
+			HitDirection = static_cast<const FPointDamageEvent&>(DamageEvent).ShotDirection.GetSafeNormal();
+		}
+		DeathImpulse = (HitDirection + FVector(0.f, 0.f, 0.25f)).GetSafeNormal() * FMath::Clamp(ActualDamage * 6.f, 250.f, 900.f);
 		GetCharacterMovement()->StopMovementImmediately();
+		GetCharacterMovement()->DisableMovement();
+		StartRagdoll();
 	}
 
 	return ActualDamage;
@@ -1103,6 +1126,7 @@ void AFPSCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(AFPSCharacter, CurrentHealth);
 	DOREPLIFETIME(AFPSCharacter, bPlayerDead);
+	DOREPLIFETIME(AFPSCharacter, DeathImpulse);
 	DOREPLIFETIME_CONDITION(AFPSCharacter, ReplicatedSlot, COND_SkipOwner);
 }
 
@@ -1168,12 +1192,60 @@ void AFPSCharacter::OnRep_PlayerDead()
 {
 	if (bPlayerDead)
 	{
-		if (CurrentWeapon)
-		{
-			CurrentWeapon->StopFire();
-		}
-		GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		GetCharacterMovement()->DisableMovement();
+		StartRagdoll();
+	}
+}
+
+void AFPSCharacter::StartRagdoll()
+{
+	if (bRagdolled)
+	{
+		return;
+	}
+	bRagdolled = true;
+	SetScoped(false);
+	if (CurrentWeapon)
+	{
+		CurrentWeapon->StopFire();
+		CurrentWeapon->SetEquipped(false);
+	}
+	ViewmodelArms->SetVisibility(false, true);
+	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+
+	USkeletalMeshComponent* Body = GetMesh();
+	if (!Body->GetPhysicsAsset())
+	{
+		Body->SetPhysicsAsset(LoadObject<UPhysicsAsset>(nullptr, TEXT("/Game/Mercenary_Male_WaveforceStudio/Rig/PA_MER_ME.PA_MER_ME")));
+	}
+	// The owner's body had its upper half hidden for the first-person view; show it all now.
+	Body->UnHideBoneByName(TEXT("spine_05"));
+	Body->SetVisibility(true, false);
+	Body->SetOwnerNoSee(false);
+	Body->SetCollisionProfileName(TEXT("Ragdoll"));
+	Body->SetAllBodiesSimulatePhysics(true);
+	Body->SetSimulatePhysics(true);
+	Body->WakeAllRigidBodies();
+	Body->bBlendPhysics = true;
+	Body->AddImpulse(FVector(DeathImpulse), NAME_None, true);
+	UE_LOG(LogTemp, Warning, TEXT("[DEATH] %s ragdoll physicsAsset=%s impulse=%s"), *GetName(), *GetNameSafe(Body->GetPhysicsAsset()), *FVector(DeathImpulse).ToString());
+
+	// Drop the gun.
+	if (ThirdPersonWeapon->GetStaticMesh())
+	{
+		ThirdPersonWeapon->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
+		ThirdPersonWeapon->SetOwnerNoSee(false);
+		ThirdPersonWeapon->SetCollisionProfileName(TEXT("PhysicsActor"));
+		ThirdPersonWeapon->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+		ThirdPersonWeapon->SetSimulatePhysics(true);
+		ThirdPersonWeapon->AddImpulse(FVector(DeathImpulse) * 0.3f, NAME_None, true);
+	}
+
+	// The dying player watches their body from a step back.
+	if (IsLocallyControlled())
+	{
+		FirstPersonCamera->SetActive(false);
+		ThirdPersonCamera->SetActive(true);
 	}
 }
 
