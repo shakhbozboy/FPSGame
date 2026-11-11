@@ -1,0 +1,26 @@
+[Unit]
+Description=FPSGame backend (server browser + matchmaking)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fpsbackend
+Group=fpsbackend
+ExecStart=/opt/fps-backend/current/fps-backend
+Environment=FPS_BACKEND_ADDR=0.0.0.0:8080
+Environment=RUST_LOG=info
+# Optional overrides (FPS_MIN_MATCH, FPS_FILL_AFTER_SECS, ...), one VAR=value per line.
+EnvironmentFile=-/etc/fps-backend.env
+# The backend shuts down gracefully on Ctrl+C (SIGINT).
+KillSignal=SIGINT
+Restart=always
+RestartSec=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

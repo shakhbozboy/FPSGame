@@ -1,0 +1,102 @@
+name: Backend CI/CD
+
+# Checks every backend change; pushes to main are also deployed to the production server.
+on:
+  push:
+    branches: [main]
+    paths: ["Backend/**", ".github/workflows/backend.yml"]
+  pull_request:
+    paths: ["Backend/**", ".github/workflows/backend.yml"]
+  workflow_dispatch:
+
+# Never run two deploys at once; a newer push waits for the running one.
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: Backend
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  check:
+    name: Lint, test, build
+    runs-on: ubuntu-latest
+    steps:
+      # Only the backend is needed; this skips the Unreal project and its LFS assets.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: Backend
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Backend
+
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+        working-directory: .
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      # Static binary: runs on the CentOS 8 server regardless of its older glibc.
+      - name: Build release
+        run: cargo build --release --locked --target "$TARGET"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fps-backend
+          path: Backend/target/${{ env.TARGET }}/release/fps-backend
+          retention-days: 14
+
+  deploy:
+    name: Deploy to server
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fps-backend
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # The deploy key may only run the server's deploy script: it reads the binary from
+      # stdin, swaps it in, restarts the service and rolls back if /health fails.
+      - name: Upload, restart, health check
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "deploy@$DEPLOY_HOST" "$GITHUB_SHA" < fps-backend
+
+      - name: Check from outside
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: curl -fsS --retry 5 --retry-delay 2 "http://$DEPLOY_HOST:8080/health"
