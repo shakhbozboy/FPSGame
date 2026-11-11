@@ -1,0 +1,28 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/GameModeBase.h"
+#include "FPSGameMode.generated.h"
+
+
+UCLASS()
+class FPSGAME_API AFPSGameMode : public AGameModeBase
+{
+	GENERATED_BODY()
+
+public:
+	AFPSGameMode();
+
+	virtual void StartPlay() override;
+	virtual void PostLogin(APlayerController* NewPlayer) override;
+	virtual void RestartPlayer(AController* NewPlayer) override;
+
+	void OnPlayerDied(AController* PlayerController, AController* Killer = nullptr);
+
+	// True when both controllers are on the same team (and are different players).
+	static bool AreTeammates(const AController* A, const AController* B);
+
+	// Distance from the map's player start to each team's spawn line (cm).
+	UPROPERTY(EditDefaultsOnly, Category = "Team")
+	float TeamSpawnDistance = 1200.f;
+};

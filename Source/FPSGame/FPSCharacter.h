@@ -1,0 +1,471 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Character.h"
+#include "FPSCharacter.generated.h"
+
+class UCameraComponent;
+class USkeletalMeshComponent;
+class UInputMappingContext;
+class UInputAction;
+class AFPSWeapon;
+class UAnimationAsset;
+class UPoseableMeshComponent;
+struct FInputActionValue;
+
+UCLASS()
+class FPSGAME_API AFPSCharacter : public ACharacter
+{
+	GENERATED_BODY()
+
+public:
+	AFPSCharacter();
+
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	virtual void NotifyControllerChanged() override;
+
+	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
+
+	UFUNCTION(BlueprintPure, Category = "Weapon")
+	AFPSWeapon* GetCurrentWeapon() const { return CurrentWeapon; }
+
+	UFUNCTION(BlueprintPure, Category = "Health")
+	float GetCurrentHealth() const { return CurrentHealth; }
+
+	UFUNCTION(BlueprintPure, Category = "Health")
+	float GetMaxHealth() const { return MaxHealth; }
+
+	UFUNCTION(BlueprintPure, Category = "Movement")
+	bool IsWalking() const { return bIsWalking; }
+
+	bool IsScoped() const { return bScoped; }
+
+	void SwitchToLastWeapon() { EquipLastWeapon(); }
+
+	int32 GetWeaponSlot(const AFPSWeapon* Weapon) const { return Weapons.IndexOfByKey(Weapon); }
+	// Shows the hitmarker on the shooter's screen (sent over the network when the shooter is a client).
+	void NotifyHitMarker(bool bHeadshot);
+
+	// --- Multiplayer RPCs
+	UFUNCTION(Server, Reliable)
+	void ServerEquipSlot(int32 InSlot);
+
+	UFUNCTION(Server, Reliable)
+	void ServerFireShots(int32 InSlot, FVector EyeLocation, const TArray<FVector>& Directions);
+
+	UFUNCTION(Server, Reliable)
+	void ServerMelee(int32 InSlot, FVector EyeLocation, FVector Direction);
+
+	UFUNCTION(Server, Reliable)
+	void ServerThrowGrenade(int32 InSlot, FVector Location, FVector Velocity);
+
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastShotFX(int32 InSlot, const TArray<FVector>& Impacts);
+
+	UFUNCTION(Client, Reliable)
+	void ClientHitMarker(bool bHeadshot);
+
+	// Console: host a LAN game on this map, or join one by IP address.
+	UFUNCTION(Exec)
+	void Host();
+
+	UFUNCTION(Exec)
+	void Join(const FString& Address);
+
+	// Backend: list running servers, join one from the list, or queue for a match.
+	UFUNCTION(Exec)
+	void Servers();
+
+	UFUNCTION(Exec)
+	void JoinServer(int32 Number);
+
+	UFUNCTION(Exec)
+	void FindMatch();
+
+	UFUNCTION(Exec)
+	void CancelMatch();
+
+	int32 GetZoomLevel() const { return ZoomLevel; }
+	void ForceUnscope() { SetScoped(false); }
+	// Small breathing drift while scoped; added to both the camera and the bullet direction.
+	FRotator GetScopeSway() const { return ScopeSway; }
+	void ShowHitMarker(bool bHeadshot);
+	float GetHitMarkerAge() const;
+	bool WasHitMarkerHeadshot() const { return bHitMarkerHead; }
+
+	// Spawns a practice dummy (and optionally a thin wall in front of it) where you are looking.
+	UFUNCTION(Exec)
+	void SpawnDummy(int32 bWithWall = 0);
+
+	// Shows sniper state, zoom, spread and cooldown, and draws the bullet ray and spread cone.
+	UFUNCTION(Exec)
+	void SniperDebug();
+
+	float GetRunSpeed() const { return RunSpeed; }
+
+	void AddViewPunch(const FRotator& Kick);
+
+	UFUNCTION(BlueprintPure, Category = "Camera")
+	float GetCameraFOV() const;
+
+	// CS2-style viewmodel console commands.
+	UFUNCTION(Exec)
+	void viewmodel_fov(float Value);
+
+	UFUNCTION(Exec)
+	void viewmodel_offset_x(float Value);
+
+	UFUNCTION(Exec)
+	void viewmodel_offset_y(float Value);
+
+	UFUNCTION(Exec)
+	void viewmodel_offset_z(float Value);
+
+	UFUNCTION(Exec)
+	void viewmodel_presetpos(int32 Preset);
+
+	// Console: SelectWeapon 1/2/3
+	UFUNCTION(Exec)
+	void SelectWeapon(int32 SlotNumber);
+
+	// Debug: set the view pitch in degrees (negative looks down).
+	UFUNCTION(Exec)
+	void LookPitch(float Pitch);
+
+	// Toggle a third-person camera to see how the character holds the gun (V key, or console "ThirdPerson").
+	UFUNCTION(Exec)
+	void ThirdPerson();
+
+	// Shows the grenade state and predicted arc.
+	UFUNCTION(Exec)
+	void GrenadeDebug();
+
+	// Prints how far the current gun's barrel is tilted from the view direction (degrees).
+	UFUNCTION(Exec)
+	void GunAngle();
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
+	virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
+
+	void StartWalk();
+	void StopWalk();
+	void StartCrouch();
+	void StopCrouch();
+	void UpdateMoveSpeed();
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WalkAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> CrouchAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Movement")
+	float RunSpeed = 500.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Movement")
+	float WalkSpeed = 260.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Movement")
+	float CrouchSpeed = 170.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Camera")
+	float ViewPunchRecoverySpeed = 9.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Camera")
+	float GunKickBack = 1.6f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Camera")
+	float GunKickUp = 0.35f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Camera")
+	float GunKickRecoverySpeed = 14.f;
+
+	// Viewmodel settings in CS2 units (1 unit = 1 inch). The mesh's Blueprint location is the anchor at CS2 defaults.
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel", meta = (ClampMin = "54", ClampMax = "68"))
+	float ViewmodelFOV = 60.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel", meta = (ClampMin = "-2.5", ClampMax = "2.5"))
+	float ViewmodelOffsetX = 1.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel", meta = (ClampMin = "-2", ClampMax = "2"))
+	float ViewmodelOffsetY = 1.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel", meta = (ClampMin = "-2", ClampMax = "2"))
+	float ViewmodelOffsetZ = -1.f;
+
+	// Squashes first-person geometry toward the camera so the gun never clips into walls.
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel", meta = (ClampMin = "0.01", ClampMax = "1"))
+	float ViewmodelScale = 0.3f;
+
+	// Viewmodel motion: lag behind mouse turns, walk bob, idle breathing. Kept subtle like CS2.
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel|Motion")
+	float SwayAmount = 0.06f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel|Motion")
+	float SwayMax = 2.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel|Motion")
+	float SwaySmoothing = 10.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel|Motion")
+	float BobAmount = 0.6f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel|Motion")
+	float BobFrequency = 1.6f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel|Motion")
+	float BreathAmount = 0.15f;
+
+	void UpdateViewmodelMotion(float DeltaSeconds, FVector& OutLocation, FRotator& OutRotation);
+	FRotator LastControlRotation = FRotator::ZeroRotator;
+	FRotator SwayRotation = FRotator::ZeroRotator;
+	float BobPhase = 0.f;
+	float BobWeight = 0.f;
+	float MotionTime = 0.f;
+
+	void ApplyViewmodelSettings();
+	FVector GetViewmodelOffset() const;
+
+	void OnWeaponFired();
+
+	bool bIsWalking = false;
+	UPROPERTY(ReplicatedUsing = OnRep_PlayerDead)
+	bool bPlayerDead = false;
+	FRotator ViewPunch = FRotator::ZeroRotator;
+	FVector GunKick = FVector::ZeroVector;
+	FVector FirstPersonMeshBaseLocation = FVector::ZeroVector;
+
+	void Move(const FInputActionValue& Value);
+	void Look(const FInputActionValue& Value);
+	void StartJump();
+	void StopJump();
+	void StartFire();
+	void StopFire();
+	void Reload();
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
+	TObjectPtr<UCameraComponent> FirstPersonCamera;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Mesh")
+	TObjectPtr<USkeletalMeshComponent> FirstPersonMesh;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputMappingContext> DefaultMappingContext;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> MoveAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> LookAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> JumpAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> FireAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> ReloadAction;
+
+	void PlayFirstPersonAction(UAnimationAsset* Anim);
+	void ReturnToIdle();
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh")
+	TObjectPtr<UAnimationAsset> FirstPersonIdleAnim;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh")
+	TObjectPtr<UAnimationAsset> FirstPersonFireAnim;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh")
+	TObjectPtr<UAnimationAsset> FirstPersonReloadAnim;
+
+	FTimerHandle TimerHandle_ReturnToIdle;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh")
+	TArray<FName> FirstPersonHiddenBones = { TEXT("neck_01") };
+
+	// Optional mesh drawn as the first-person arms (sleeves/gloves). Must use UE mannequin bone names; empty = FirstPersonMesh's mesh.
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel")
+	TObjectPtr<USkeletalMesh> ViewmodelArmsMesh;
+
+	// Material slots of the viewmodel arms mesh to hide (torso, legs, head...), drawn with ViewmodelHiddenMaterial.
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel")
+	TArray<int32> ViewmodelArmsHiddenSlots;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Viewmodel")
+	TObjectPtr<UMaterialInterface> ViewmodelHiddenMaterial;
+
+	// Visible arms: a posable copy of the animated FirstPersonMesh so the left hand can be IK'd onto the weapon.
+	UPROPERTY(VisibleAnywhere, Category = "Mesh")
+	TObjectPtr<UPoseableMeshComponent> ViewmodelArms;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	FName LeftHandIKSocket = TEXT("GripPoint_002");
+
+	// Extra offset of the left hand target in weapon-socket space, for fine tuning.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	FVector LeftHandIKOffset = FVector::ZeroVector;
+
+	// Slides the left hand target this far along the barrel (towards the muzzle), in cm.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftHandForwardOnBarrel = 34.f;
+
+	// Drops the left hand target below the barrel line so the hand wraps the handguard from underneath, in cm.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftHandBelowBarrel = 0.5f;
+
+	// Moves the left hand target to the camera's right, onto the gun's centre line, in cm.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftHandRight = 8.f;
+
+	// Extra bend per finger joint (degrees) so the left fingers close around the handguard.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftFingerCurl = 50.f;
+
+	// True: the left hand keeps the animation's wrist angle and finger shape and is only moved onto the gun.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	bool bKeepAnimatedHandShape = true;
+
+	// Camera-space nudge (X forward, Y right, Z up) for the left hand when using the animated hand shape.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	FVector AnimatedHandOffset = FVector(0.f, 4.f, 3.f);
+
+	// How much the left fingers point up (vs. across to the right) when wrapping the handguard.
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK", meta = (ClampMin = "0", ClampMax = "1"))
+	float LeftFingerUpBias = 0.35f;
+
+	void PoseLeftHandGrip(const FVector& BarrelDirWorld, bool bOrientHand);
+	bool bLoggedLeftHandGrip = false;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftShoulderDrop = 32.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftShoulderOut = -2.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
+	float LeftHandIKBlendSpeed = 10.f;
+
+	void UpdateViewmodelArms(float DeltaSeconds);
+	float LeftHandIKAlpha = 1.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon")
+	FName WeaponAttachSocket = TEXT("HandGrip_R");
+
+	// Used only when WeaponLoadout is empty.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon")
+	TSubclassOf<AFPSWeapon> StarterWeaponClass;
+
+	// Weapons in slot order: key 1 = first entry, 2 = second, 3 = third.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon")
+	TArray<TSubclassOf<AFPSWeapon>> WeaponLoadout;
+
+	// 0-based slot equipped on spawn.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon")
+	int32 StartingWeaponSlot = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Weapon")
+	TObjectPtr<AFPSWeapon> CurrentWeapon;
+
+	UPROPERTY()
+	TArray<TObjectPtr<AFPSWeapon>> Weapons;
+
+	int32 CurrentSlot = INDEX_NONE;
+	int32 LastSlot = INDEX_NONE;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot1Action;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot2Action;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot3Action;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot4Action;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot5Action;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot6Action;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> WeaponSlot7Action;
+
+	// Right click: sniper scope.
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> ScopeAction;
+
+	bool bScoped = false;
+	int32 ZoomLevel = 0;
+
+	// Weapon slot other players see in this character's hand.
+	UPROPERTY(ReplicatedUsing = OnRep_ReplicatedSlot)
+	int32 ReplicatedSlot = INDEX_NONE;
+
+	UFUNCTION()
+	void OnRep_ReplicatedSlot();
+
+	UFUNCTION()
+	void OnRep_PlayerDead();
+
+	UFUNCTION()
+	void OnRep_Health(float OldHealth);
+
+	// Third-person copy of the held gun, seen by everyone except the owner.
+	UPROPERTY(VisibleAnywhere, Category = "Weapon")
+	TObjectPtr<UStaticMeshComponent> ThirdPersonWeapon;
+
+	void UpdateThirdPersonWeapon(int32 InSlot);
+	void SetupLocalView();
+	bool bLocalViewApplied = false;
+	float ZoomFromFOV = 90.f;
+	float ZoomToFOV = 90.f;
+	float ZoomStartTime = -100.f;
+	FRotator ScopeSway = FRotator::ZeroRotator;
+	float HitMarkerTime = -100.f;
+	bool bHitMarkerHead = false;
+	void SetZoomLevel(int32 NewLevel);
+	void AimAt(const FVector& Target);
+	FVector ThrowPoseLocation = FVector::ZeroVector;
+	FRotator ThrowPoseRotation = FRotator::ZeroRotator;
+	FVector ThrowPoseStartLocation = FVector::ZeroVector;
+	FRotator ThrowPoseStartRotation = FRotator::ZeroRotator;
+	int32 LastGrenadeState = -1;
+	bool bGrenadeLeftArmShown = false;
+	void UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionRotation);
+	void OnSecondaryPressed();
+	void OnSecondaryReleased();
+	void ToggleScope();
+	void SetScoped(bool bNewScoped);
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> LastWeaponAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> ThirdPersonAction;
+
+	// Third-person view camera, offset behind and to the right of the first-person camera.
+	UPROPERTY(VisibleAnywhere, Category = "Camera")
+	TObjectPtr<UCameraComponent> ThirdPersonCamera;
+
+	bool bThirdPerson = false;
+	void ApplyViewModeToPrimitives();
+
+	void EquipSlot(int32 Slot);
+	void EquipLastWeapon();
+	void OnWeaponReloadStarted();
+	UAnimationAsset* GetActiveIdleAnim() const;
+
+	FQuat FirstPersonMeshBaseRotation = FQuat::Identity;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Health")
+	float MaxHealth = 100.f;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, ReplicatedUsing = OnRep_Health, Category = "Health")
+	float CurrentHealth = 100.f;
+};

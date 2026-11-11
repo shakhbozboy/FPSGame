@@ -1,0 +1,28 @@
+# Unreal generated folders (rebuilt automatically)
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Build/
+Packaged/
+*/Binaries/
+*/Intermediate/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
+*.sdf
+*.VC.db
+*.opendb
+
+# Packaging / temp
+*.pdb
+*.tmp
+
+# Valve CS2 content: not used by the game, kept out of the repo
+Downloads/
+Content/Fab/CS2___CS_GO_Printstream_Collection/
+*.7z
