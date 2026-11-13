@@ -16,6 +16,11 @@ public:
 	virtual void StartPlay() override;
 	virtual void PostLogin(APlayerController* NewPlayer) override;
 	virtual void RestartPlayer(AController* NewPlayer) override;
+	virtual FString InitNewPlayer(APlayerController* NewPlayerController, const FUniqueNetIdRepl& UniqueId, const FString& Options, const FString& Portal = TEXT("")) override;
+	virtual void HandleStartingNewPlayer_Implementation(APlayerController* NewPlayer) override;
+
+	// Started on its own (not hosting or joined, no test flags): show the start menu instead of playing.
+	bool IsMenuMode() const;
 
 	void OnPlayerDied(AController* PlayerController, AController* Killer = nullptr);
 

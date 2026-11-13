@@ -2,6 +2,9 @@
 #include "FPSCharacter.h"
 #include "GameFramework/Character.h"
 #include "FPSGrenade.h"
+#include "FPSSound.h"
+#include "FPSBloodFX.h"
+#include "FPSTracerFX.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
@@ -252,6 +255,30 @@ FVector2D AFPSWeapon::GetPatternOffset(int32 ShotIndex) const
 
 float AFPSWeapon::GetCurrentSpread() const
 {
+	const float Target = GetTargetSpread();
+	const AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner());
+	// The sniper keeps its own scoped rule (perfect as soon as you stand still), so quick-scopes work.
+	if (!OwnerCharacter || (bBoltAction && OwnerCharacter->IsScoped() && !OwnerCharacter->GetCharacterMovement()->IsFalling()))
+	{
+		return Target;
+	}
+	const double Now = GetWorld()->TimeSeconds;
+	if (SmoothedSpread < 0.f)
+	{
+		SmoothedSpread = Target;
+	}
+	else
+	{
+		const float Dt = FMath::Clamp(float(Now - SmoothedSpreadTime), 0.f, 1.f);
+		const float Tau = Target > SmoothedSpread ? SpreadRiseTime : SpreadRecoverTime;
+		SmoothedSpread += (Target - SmoothedSpread) * (1.f - FMath::Exp(-Dt / FMath::Max(Tau, 0.001f)));
+	}
+	SmoothedSpreadTime = Now;
+	return SmoothedSpread;
+}
+
+float AFPSWeapon::GetTargetSpread() const
+{
 	const AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner());
 	if (!OwnerCharacter)
 	{
@@ -274,10 +301,10 @@ float AFPSWeapon::GetCurrentSpread() const
 
 	const float RunSpeed = FMath::Max(OwnerCharacter->GetRunSpeed(), 1.f);
 	const float SpeedAlpha = FMath::Clamp(OwnerCharacter->GetVelocity().Size2D() / RunSpeed, 0.f, 1.f);
-	const float MoveScale = OwnerCharacter->IsWalking() ? WalkingSpreadScale : 1.f;
+	const float MoveScale = (OwnerCharacter->IsWalking() ? WalkingSpreadScale : 1.f) * (Movement->IsCrouching() ? CrouchMoveScale : 1.f);
 	const float BaseSpread = bScoped ? ScopedSpread : (Movement->IsCrouching() ? CrouchSpread : StandingSpread);
 
-	return BaseSpread + SpeedAlpha * SpeedAlpha * MaxMovingSpread * MoveScale + GetDecayedSprayProgress() * SpreadPerSprayShot;
+	return FMath::Min(BaseSpread + SpeedAlpha * SpeedAlpha * MaxMovingSpread * MoveScale + GetDecayedSprayProgress() * SpreadPerSprayShot, MaxSpread);
 }
 
 void AFPSWeapon::Fire()
@@ -418,6 +445,14 @@ FVector AFPSWeapon::FireTrace(const FVector& EyeLocation, const FVector& ShotDir
 		}
 		ImpactPoint = Hit.ImpactPoint;
 		const bool bHitTarget = ApplyBulletHit(Hit, ShotDirection, ShotDamage, InstigatorController, bApplyDamage);
+		if (Cast<AFPSCharacter>(Hit.GetActor()))
+		{
+			const APawn* Shooter = Cast<APawn>(GetOwner());
+			if (Shooter && Shooter->IsLocallyControlled())
+			{
+				AFPSBloodFX::SpawnBloodHit(GetWorld(), Hit, ShotDirection);
+			}
+		}
 		if (bWeaponDebug)
 		{
 			DrawDebugLine(GetWorld(), TraceStart, Hit.ImpactPoint, Layer == 0 ? FColor::Red : FColor::Orange, false, 2.f, 0, 0.6f);
@@ -463,9 +498,8 @@ FVector AFPSWeapon::FireTrace(const FVector& EyeLocation, const FVector& ShotDir
 	const float TracerLength = TracerVector.Size();
 	if (TracerLength > 50.f)
 	{
-		TracerMesh->SetWorldLocationAndRotation(MuzzleLocation + TracerVector * 0.5f, FRotationMatrix::MakeFromZ(TracerVector).Rotator());
-		TracerMesh->SetWorldScale3D(FVector(0.012f, 0.012f, TracerLength / 100.f));
-		TracerMesh->SetHiddenInGame(false);
+		// A 20 m streak flies from the muzzle to the hit.
+		AFPSTracerFX::SpawnTracer(GetWorld(), MuzzleLocation, ImpactPoint, TracerMesh->GetStaticMesh(), TracerMaterial);
 	}
 	return ImpactPoint;
 }
@@ -797,20 +831,31 @@ void AFPSWeapon::MeleeHit(const FVector& EyeLocation, const FVector& Direction, 
 	}
 }
 
-void AFPSWeapon::PlayRemoteShotFX(const FVector& FromLocation, const TArray<FVector>& Impacts)
+void AFPSWeapon::PlayRemoteShotFX(const FVector& FromLocation, const FVector& MuzzleLocation, const TArray<FVector>& Impacts, bool bBulletHoles)
 {
 	if (FireSound)
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, FireSound, FromLocation, 1.f, FireSoundPitch);
+		// Other players' shots: loud nearby, fading out over about 60 m.
+		UGameplayStatics::PlaySoundAtLocation(this, FireSound, FromLocation, FRotator::ZeroRotator, 1.f, FireSoundPitch, 0.f, FPSGetAttenuation(600.f, 6000.f));
 	}
 	for (const FVector& Impact : Impacts)
 	{
+		// Streak from the gun in the shooter's hands to the hit.
+		AFPSTracerFX::SpawnTracer(GetWorld(), MuzzleLocation, Impact, TracerMesh->GetStaticMesh(), TracerMaterial);
+
 		// Find the surface again locally so the bullet hole lands on it.
 		const FVector Direction = (Impact - FromLocation).GetSafeNormal();
 		FCollisionQueryParams Params(SCENE_QUERY_STAT(RemoteShot), false, GetOwner());
 		FHitResult Hit;
-		if (GetWorld()->LineTraceSingleByChannel(Hit, Impact - Direction * 20.f, Impact + Direction * 20.f, ECC_Visibility, Params)
-			&& !(Hit.GetActor() && (Cast<APawn>(Hit.GetActor()) || Hit.GetActor()->ActorHasTag(TEXT("Target")))))
+		if (!GetWorld()->LineTraceSingleByChannel(Hit, Impact - Direction * 20.f, Impact + Direction * 20.f, ECC_Visibility, Params))
+		{
+			continue;
+		}
+		if (Cast<AFPSCharacter>(Hit.GetActor()))
+		{
+			AFPSBloodFX::SpawnBloodHit(GetWorld(), Hit, Direction);
+		}
+		else if (bBulletHoles && !(Hit.GetActor() && (Cast<APawn>(Hit.GetActor()) || Hit.GetActor()->ActorHasTag(TEXT("Target")))))
 		{
 			SpawnBulletDecal(Hit, Hit.ImpactNormal);
 		}
@@ -862,6 +907,7 @@ bool AFPSWeapon::ApplyBulletHit(const FHitResult& Hit, const FVector& ShotDirect
 	const bool bLegs = (HitComponent && HitComponent->ComponentHasTag(TEXT("Legs"))) || Bone.Contains(TEXT("thigh")) || Bone.Contains(TEXT("calf")) || Bone.Contains(TEXT("foot"));
 	bool bHeadHit = bHead;
 	bool bLegsHit = bLegs;
+	bool bStomachHit = !bHead && !bLegs && (Bone.Contains(TEXT("pelvis")) || Bone.Contains(TEXT("spine_01")));
 	if (const ACharacter* HitCharacter = Cast<ACharacter>(HitActor); HitCharacter && HitComponent == HitCharacter->GetRootComponent())
 	{
 		// Player capsule: decide the body part from hit height.
@@ -869,8 +915,9 @@ bool AFPSWeapon::ApplyBulletHit(const FHitResult& Hit, const FVector& ShotDirect
 		const float Relative = Hit.ImpactPoint.Z - HitCharacter->GetActorLocation().Z;
 		bHeadHit = Relative > HalfHeight - 25.f;
 		bLegsHit = Relative < -HalfHeight * 0.15f;
+		bStomachHit = !bHeadHit && !bLegsHit && Relative < HalfHeight * 0.15f;
 	}
-	const float FinalDamage = BaseDamage * (bHeadHit ? HeadMultiplier : bLegsHit ? LegMultiplier : 1.f);
+	const float FinalDamage = BaseDamage * (bHeadHit ? HeadMultiplier : bLegsHit ? LegMultiplier : bStomachHit ? StomachMultiplier : 1.f);
 	const bool bTarget = HitActor && (Cast<APawn>(HitActor) || HitActor->ActorHasTag(TEXT("Target")));
 
 	if (HitActor && bApplyDamage)
@@ -880,7 +927,7 @@ bool AFPSWeapon::ApplyBulletHit(const FHitResult& Hit, const FVector& ShotDirect
 	}
 	if (bTarget && bApplyDamage)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[SNIPER] hit %s part=%s damage=%.1f"), *GetNameSafe(HitActor), bHeadHit ? TEXT("head") : bLegsHit ? TEXT("legs") : TEXT("body"), FinalDamage);
+		UE_LOG(LogTemp, Warning, TEXT("[SNIPER] hit %s part=%s damage=%.1f"), *GetNameSafe(HitActor), bHeadHit ? TEXT("head") : bLegsHit ? TEXT("legs") : bStomachHit ? TEXT("stomach") : TEXT("chest"), FinalDamage);
 		if (AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner()))
 		{
 			OwnerCharacter->NotifyHitMarker(bHeadHit);

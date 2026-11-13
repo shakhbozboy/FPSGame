@@ -74,6 +74,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Weapon")
 	float GetCurrentSpread() const;
 
+	// Spread the situation calls for right now (no smoothing).
+	float GetTargetSpread() const;
+
 	UFUNCTION(BlueprintPure, Category = "Weapon")
 	FText GetWeaponName() const { return WeaponName; }
 
@@ -90,8 +93,11 @@ public:
 	TArray<FVector> ServerFire(const FVector& EyeLocation, const TArray<FVector>& Directions, AController* InstigatorController);
 	void MeleeHit(const FVector& EyeLocation, const FVector& Direction, AController* InstigatorController);
 	void SpawnGrenade(const FVector& Location, const FVector& Velocity, AController* InstigatorController);
-	void PlayRemoteShotFX(const FVector& FromLocation, const TArray<FVector>& Impacts);
+	// Another player's shot: sound, tracers from MuzzleLocation, blood, and (unless the server already made them) bullet holes.
+	void PlayRemoteShotFX(const FVector& FromLocation, const FVector& MuzzleLocation, const TArray<FVector>& Impacts, bool bBulletHoles);
 	UStaticMeshComponent* GetDisplayMeshComponent() const { return DisplayMesh; }
+	UStaticMeshComponent* GetMuzzleFlashComponent() const { return MuzzleFlashMesh; }
+	USoundBase* GetReloadSound() const { return ReloadSound; }
 
 	bool IsMelee() const { return bMelee; }
 	bool IsThrowable() const { return bThrowable; }
@@ -226,6 +232,10 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Sniper")
 	float LegMultiplier = 0.75f;
+
+	// Stomach (between the legs and the chest) takes a little more than the chest, as in CS.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Sniper")
+	float StomachMultiplier = 1.25f;
 
 	// Thickest surface (cm) a bullet can pass through; 0 = no wallbang.
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Sniper")
@@ -406,6 +416,21 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
 	float SpreadPerSprayShot = 0.07f;
 
+	// Spread never goes above this (degrees).
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
+	float MaxSpread = 12.f;
+
+	// Inaccuracy grows fast and recovers slowly, so you need a moment after stopping or landing.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
+	float SpreadRiseTime = 0.05f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
+	float SpreadRecoverTime = 0.3f;
+
+	// Crouching also shrinks the moving penalty.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
+	float CrouchMoveScale = 0.7f;
+
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|FX")
 	TObjectPtr<USoundBase> FireSound;
 
@@ -480,6 +505,9 @@ private:
 	int32 CurrentAmmo = 0;
 
 	bool bIsReloading = false;
+
+	mutable float SmoothedSpread = -1.f;
+	mutable double SmoothedSpreadTime = 0.0;
 
 	FTimerHandle TimerHandle_ShotTimerExpired;
 	FTimerHandle TimerHandle_Reload;

@@ -117,10 +117,41 @@ void AFPSHUD::DrawHUD()
 		const FString Top = FString::Printf(TEXT("You: Team %s    A %d - %d B    K %d / D %d"),
 			MyPS->Team == 0 ? TEXT("A") : TEXT("B"), GS->TeamAScore, GS->TeamBScore, MyPS->Kills, MyPS->Deaths);
 		DrawText(Top, MyPS->Team == 0 ? FLinearColor(0.4f, 0.7f, 1.f) : FLinearColor(1.f, 0.6f, 0.3f), Canvas->ClipX * 0.5f - 220.f, 20.f, nullptr, 1.4f);
+
+		// Player under the crosshair: name and HP above the head, blue for a teammate, red for an enemy.
+		const AFPSCharacter* Aimed = nullptr;
+		if (PlayerOwner)
+		{
+			FVector ViewLocation;
+			FRotator ViewRotation;
+			PlayerOwner->GetPlayerViewPoint(ViewLocation, ViewRotation);
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(AimLabel), false, FPSCharacter);
+			FHitResult Hit;
+			if (GetWorld()->LineTraceSingleByChannel(Hit, ViewLocation, ViewLocation + ViewRotation.Vector() * 10000.f, ECC_Visibility, Params))
+			{
+				Aimed = Cast<AFPSCharacter>(Hit.GetActor());
+			}
+		}
+		const AFPSPlayerState* AimedPS = Aimed ? Aimed->GetPlayerState<AFPSPlayerState>() : nullptr;
+		if (AimedPS && !Aimed->IsDead())
+		{
+			const FVector Screen = Project(Aimed->GetActorLocation() + FVector(0.f, 0.f, 115.f));
+			if (Screen.Z > 0.f)
+			{
+				const bool bTeammate = AimedPS->Team == MyPS->Team;
+				const FLinearColor Color = bTeammate ? FLinearColor(0.25f, 0.55f, 1.f) : FLinearColor(1.f, 0.2f, 0.2f);
+				const FString Label = FString::Printf(TEXT("%s  %.0f HP"), *AimedPS->GetPlayerName(), Aimed->GetCurrentHealth());
+				float W = 0.f, H = 0.f;
+				GetTextSize(Label, W, H, nullptr, 1.2f);
+				DrawText(Label, FLinearColor(0.f, 0.f, 0.f, 0.8f), Screen.X - W * 0.5f + 1.f, Screen.Y - H + 1.f, nullptr, 1.2f);
+				DrawText(Label, Color, Screen.X - W * 0.5f, Screen.Y - H, nullptr, 1.2f);
+			}
+		}
+
 		for (TActorIterator<AFPSCharacter> It(GetWorld()); It; ++It)
 		{
 			const AFPSPlayerState* OtherPS = It->GetPlayerState<AFPSPlayerState>();
-			if (*It == FPSCharacter || !OtherPS || OtherPS->Team != MyPS->Team)
+			if (*It == FPSCharacter || *It == Aimed || !OtherPS || OtherPS->Team != MyPS->Team)
 			{
 				continue;
 			}

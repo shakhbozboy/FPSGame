@@ -1,4 +1,6 @@
 #include "FPSGrenade.h"
+#include "FPSSound.h"
+#include "FPSExplosionFX.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
@@ -129,12 +131,11 @@ void AFPSGrenade::MulticastExplodeFX_Implementation()
 	Body->SetHiddenInGame(true);
 	if (ExplosionSound)
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, ExplosionSound, GetActorLocation(), 1.5f, 0.45f);
+		// Real explosion recording: normal pitch, loud up close and heard far away.
+		UGameplayStatics::PlaySoundAtLocation(this, ExplosionSound, GetActorLocation(), FRotator::ZeroRotator, 1.5f, 1.f, 0.f, FPSGetAttenuation(1000.f, 8000.f));
 	}
-	Flash->SetHiddenInGame(false);
-	ExplodeTime = GetWorld()->TimeSeconds;
-	GetWorldTimerManager().SetTimer(TimerHandle_Flash, this, &AFPSGrenade::UpdateFlash, 0.016f, true);
-	UpdateFlash();
+	// Layered explosion effect (flash, fireball, smoke, sparks, shockwave, scorch, camera shake).
+	AFPSExplosionFX::SpawnExplosion(GetWorld(), GetActorLocation() + FVector(0.f, 0.f, 10.f), Radius);
 }
 
 void AFPSGrenade::UpdateFlash()

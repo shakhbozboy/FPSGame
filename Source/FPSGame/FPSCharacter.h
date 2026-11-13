@@ -22,6 +22,22 @@ public:
 	AFPSCharacter();
 
 	bool IsDead() const { return bPlayerDead; }
+	double GetBodyFireTime() const { return BodyFireTime; }
+
+	// Keeps at most 12 wound patches on the body; the oldest goes first.
+	void AddWoundPatch(UStaticMeshComponent* Patch)
+	{
+		WoundPatches.Add(Patch);
+		if (WoundPatches.Num() > 12)
+		{
+			if (WoundPatches[0])
+			{
+				WoundPatches[0]->DestroyComponent();
+			}
+			WoundPatches.RemoveAt(0);
+		}
+	}
+	double GetBodyReloadTime() const { return BodyReloadTime; }
 
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 	virtual void NotifyControllerChanged() override;
@@ -67,6 +83,27 @@ public:
 	UFUNCTION(Client, Reliable)
 	void ClientHitMarker(bool bHeadshot);
 
+	// Played to the player who got shot: body-hit sound, or the headshot sound if one is set up.
+	UFUNCTION(Client, Unreliable)
+	void ClientTookHit(bool bHeadshot);
+
+	// Helmet: a headshot on a helmeted player plays the helmet clink, otherwise the bare headshot sound.
+	// Everyone spawns with one for now (no armor shop yet). Console: Helmet  (takes yours off / puts it on).
+	UPROPERTY(Replicated)
+	bool bHasHelmet = true;
+
+	UFUNCTION(Exec)
+	void Helmet();
+
+	UFUNCTION(Server, Reliable)
+	void ServerSetHelmet(bool bOn);
+
+	// Reload shown to other players.
+	UFUNCTION(Server, Reliable)
+	void ServerReloadFX();
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastReloadFX();
+
 	// Console: host a LAN game on this map, or join one by IP address.
 	UFUNCTION(Exec)
 	void Host();
@@ -106,6 +143,9 @@ public:
 	float GetRunSpeed() const { return RunSpeed; }
 
 	void AddViewPunch(const FRotator& Kick);
+
+	// Explosion nearby: shakes the view for a moment; Strength 0..1 (1 = right next to it).
+	void AddExplosionShake(float Strength) { ShakeStrength = FMath::Max(ShakeStrength * FMath::Max(0.f, 1.f - ShakeAge / 0.5f), Strength); ShakeAge = 0.f; }
 
 	UFUNCTION(BlueprintPure, Category = "Camera")
 	float GetCameraFOV() const;
@@ -233,6 +273,32 @@ protected:
 	void OnWeaponFired();
 
 	bool bIsWalking = false;
+
+	// Time of the last shot seen on this machine; the body animation plays the fire clip from it.
+	double BodyFireTime = -100.0;
+	double BodyReloadTime = -100.0;
+	float ShakeStrength = 0.f;
+	float ShakeAge = 10.f;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UStaticMeshComponent>> WoundPatches;
+
+	// Footsteps: running on the ground is heard by everyone nearby; walking (Shift) and crouching are silent.
+	void UpdateFootsteps(float DeltaSeconds);
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<USoundBase>> FootstepSounds;
+	float StepDistance = 0.f;
+	int32 LastStepIndex = -1;
+
+	// Muzzle flash on the gun other players see.
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> ThirdPersonMuzzle;
+	FTimerHandle TimerHandle_ThirdPersonMuzzle;
+
+	// Extra pieces of a multi-part gun, attached under ThirdPersonWeapon.
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UStaticMeshComponent>> ThirdPersonParts;
+
 	UPROPERTY(ReplicatedUsing = OnRep_PlayerDead)
 	bool bPlayerDead = false;
 	FRotator ViewPunch = FRotator::ZeroRotator;

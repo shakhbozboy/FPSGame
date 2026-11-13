@@ -21,6 +21,11 @@
 #include "InputAction.h"
 #include "InputActionValue.h"
 #include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSequence.h"
+#include "Misc/Paths.h"
+#include "FPSBodyAnimInstance.h"
+#include "FPSSound.h"
+#include "Sound/SoundBase.h"
 #include "Components/PoseableMeshComponent.h"
 #include "TwoBoneIK.h"
 #include "TimerManager.h"
@@ -258,7 +263,15 @@ void AFPSCharacter::BeginPlay()
 		Weapons.Add(Weapon);
 	}
 
+	// Body: rifle locomotion, upper-body fire and crouch for other players to see.
+	GetMesh()->SetAnimInstanceClass(UFPSBodyAnimInstance::StaticClass());
+
 	EquipSlot(FMath::Clamp(StartingWeaponSlot, 0, FMath::Max(Weapons.Num() - 1, 0)));
+	if (GetLocalRole() == ROLE_SimulatedProxy)
+	{
+		// Another player's gun may have arrived before BeginPlay; show what they really hold.
+		UpdateThirdPersonWeapon(ReplicatedSlot);
+	}
 }
 
 void AFPSCharacter::EquipSlot(int32 Slot)
@@ -278,10 +291,11 @@ void AFPSCharacter::EquipSlot(int32 Slot)
 	CurrentSlot = Slot;
 	CurrentWeapon = Weapons[Slot];
 	CurrentWeapon->SetEquipped(true);
+	// Every machine builds the third-person gun (the replicated slot only fires OnRep when it changes).
+	UpdateThirdPersonWeapon(Slot);
 	if (HasAuthority())
 	{
 		ReplicatedSlot = Slot;
-		UpdateThirdPersonWeapon(Slot);
 	}
 	else if (IsLocallyControlled())
 	{
@@ -376,14 +390,16 @@ void AFPSCharacter::UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionR
 	{
 	case EGrenadeState::PinPull:
 	case EGrenadeState::Hold:
-		TargetLocation = FMath::Lerp(FVector(4.f, 2.f, -14.f), FVector(-10.f, 6.f, 15.f), Over);
-		TargetRotation = FRotator(-25.f, 0.f, 5.f) + (FRotator(20.f, 6.f, 12.f) - FRotator(-25.f, 0.f, 5.f)) * Over;
+		// Overhand: arm raised up and back (kept on screen), grenade tipped back.
+		TargetLocation = FMath::Lerp(FVector(4.f, 2.f, -14.f), FVector(-6.f, 7.f, 14.f), Over);
+		TargetRotation = FRotator(-25.f, 0.f, 5.f) + (FRotator(24.f, 6.f, 12.f) - FRotator(-25.f, 0.f, 5.f)) * Over;
 		Curve = FMath::InterpEaseInOut(0.f, 1.f, T, 2.f);
 		break;
 	case EGrenadeState::Throw:
 	{
-		TargetLocation = FMath::Lerp(FVector(22.f, -3.f, 10.f), FVector(24.f, -9.f, 3.f), Over);
-		TargetRotation = FRotator(28.f, -5.f, 0.f) + (FRotator(-24.f, -12.f, -8.f) - FRotator(28.f, -5.f, 0.f)) * Over;
+		// Overhand: whips forward over the head and finishes low in front.
+		TargetLocation = FMath::Lerp(FVector(22.f, -3.f, 10.f), FVector(26.f, -7.f, 2.f), Over);
+		TargetRotation = FRotator(28.f, -5.f, 0.f) + (FRotator(-28.f, -10.f, -6.f) - FRotator(28.f, -5.f, 0.f)) * Over;
 		// Back ease: snaps forward and overshoots for the follow-through.
 		const float U = T - 1.f;
 		Curve = 1.f + 2.7f * U * U * U + 1.7f * U * U;
@@ -458,6 +474,14 @@ void AFPSCharacter::ShowHitMarker(bool bHeadshot)
 {
 	HitMarkerTime = GetWorld()->TimeSeconds;
 	bHitMarkerHead = bHeadshot;
+	// The shooter hears a confirmation when they land a headshot (works for host and joined players).
+	if (bHeadshot)
+	{
+		if (USoundBase* Confirm = LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Player/Headshot_Confirm.Headshot_Confirm"), nullptr, LOAD_NoWarn | LOAD_Quiet))
+		{
+			UGameplayStatics::PlaySound2D(this, Confirm);
+		}
+	}
 }
 
 float AFPSCharacter::GetHitMarkerAge() const
@@ -515,6 +539,17 @@ void AFPSCharacter::SniperDebug()
 
 void AFPSCharacter::OnWeaponReloadStarted()
 {
+	if (IsLocallyControlled())
+	{
+		if (HasAuthority())
+		{
+			MulticastReloadFX();
+		}
+		else
+		{
+			ServerReloadFX();
+		}
+	}
 	SetScoped(false);
 	UAnimationAsset* Anim = CurrentWeapon && CurrentWeapon->GetReloadAnim() ? CurrentWeapon->GetReloadAnim() : FirstPersonReloadAnim.Get();
 	PlayFirstPersonAction(Anim);
@@ -599,9 +634,67 @@ void AFPSCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCompon
 	}
 }
 
+void AFPSCharacter::UpdateFootsteps(float DeltaSeconds)
+{
+	const UCharacterMovementComponent* Move = GetCharacterMovement();
+	const float Speed = GetVelocity().Size2D();
+	if (bPlayerDead || !Move || !Move->IsMovingOnGround() || bIsCrouched || Speed < WalkSpeed + 40.f)
+	{
+		// Half a stride already "taken", so the first step after starting to run comes quickly.
+		StepDistance = 80.f;
+		return;
+	}
+	if (FootstepSounds.Num() == 0)
+	{
+		for (int32 i = 1; i <= 4; ++i)
+		{
+			const FString Path = FString::Printf(TEXT("/Game/Audio/Footsteps/Footstep_%02d.Footstep_%02d"), i, i);
+			if (USoundBase* Sound = LoadObject<USoundBase>(nullptr, *Path))
+			{
+				FootstepSounds.Add(Sound);
+			}
+		}
+		if (FootstepSounds.Num() == 0)
+		{
+			return;
+		}
+	}
+	StepDistance += Speed * DeltaSeconds;
+	if (StepDistance < 160.f)
+	{
+		return;
+	}
+	StepDistance = 0.f;
+	int32 Index = FMath::RandRange(0, FootstepSounds.Num() - 1);
+	if (Index == LastStepIndex && FootstepSounds.Num() > 1)
+	{
+		Index = (Index + 1) % FootstepSounds.Num();
+	}
+	LastStepIndex = Index;
+	const FVector Feet = GetActorLocation() - FVector(0.f, 0.f, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+	const float Pitch = FMath::FRandRange(0.92f, 1.08f);
+	if (IsLocallyControlled())
+	{
+		// Your own steps: not 3D, so they sound the same in both ears whichever way you move.
+		UGameplayStatics::PlaySound2D(this, FootstepSounds[Index], 0.45f, Pitch);
+	}
+	else
+	{
+		UGameplayStatics::PlaySoundAtLocation(this, FootstepSounds[Index], Feet, FRotator::ZeroRotator, 1.f, Pitch, 0.f, FPSGetAttenuation(200.f, 2000.f));
+	}
+}
+
 void AFPSCharacter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (ShakeAge < 0.5f && ShakeStrength > 0.f)
+	{
+		// Explosion shake: random jolts that die away over half a second.
+		ShakeAge += DeltaSeconds;
+		const float Amount = ShakeStrength * FMath::Square(FMath::Max(0.f, 1.f - ShakeAge / 0.5f)) * 2.5f;
+		AddViewPunch(FRotator(FMath::FRandRange(-1.f, 1.f) * Amount, FMath::FRandRange(-1.f, 1.f) * Amount, FMath::FRandRange(-1.f, 1.f) * Amount * 0.5f));
+	}
+	UpdateFootsteps(DeltaSeconds);
 
 	ViewPunch = FMath::RInterpTo(ViewPunch, FRotator::ZeroRotator, DeltaSeconds, ViewPunchRecoverySpeed);
 	GunKick = FMath::VInterpTo(GunKick, FVector::ZeroVector, DeltaSeconds, GunKickRecoverySpeed);
@@ -1089,6 +1182,14 @@ float AFPSCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEv
 		EventInstigator ? *GetNameSafe(EventInstigator->PlayerState) : TEXT("world"), FMath::Max(CurrentHealth - ActualDamage, 0.f));
 
 	CurrentHealth = FMath::Clamp(CurrentHealth - ActualDamage, 0.f, MaxHealth);
+
+	// Tell the victim they were hit, and where (head = top of the capsule, as the weapon decides it).
+	if (ActualDamage > 0.f && DamageEvent.IsOfType(FPointDamageEvent::ClassID))
+	{
+		const FPointDamageEvent& Point = static_cast<const FPointDamageEvent&>(DamageEvent);
+		const float Relative = Point.HitInfo.ImpactPoint.Z - GetActorLocation().Z;
+		ClientTookHit(Relative > GetCapsuleComponent()->GetScaledCapsuleHalfHeight() - 25.f);
+	}
 	if (bScoped && ActualDamage > 0.f)
 	{
 		// Getting hit while scoped knocks the aim.
@@ -1112,7 +1213,9 @@ float AFPSCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEv
 		{
 			HitDirection = static_cast<const FPointDamageEvent&>(DamageEvent).ShotDirection.GetSafeNormal();
 		}
-		DeathImpulse = (HitDirection + FVector(0.f, 0.f, 0.25f)).GetSafeNormal() * FMath::Clamp(ActualDamage * 6.f, 250.f, 900.f);
+		// Knock-back is mostly horizontal; only a little lift so it reads as a hit, not a jump.
+		HitDirection.Z = FMath::Clamp(HitDirection.Z, -0.2f, 0.2f);
+		DeathImpulse = (HitDirection.GetSafeNormal2D() + FVector(0.f, 0.f, 0.1f)).GetSafeNormal() * FMath::Clamp(ActualDamage * 22.f, 1500.f, 3000.f);
 		GetCharacterMovement()->StopMovementImmediately();
 		GetCharacterMovement()->DisableMovement();
 		StartRagdoll();
@@ -1127,6 +1230,7 @@ void AFPSCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	DOREPLIFETIME(AFPSCharacter, CurrentHealth);
 	DOREPLIFETIME(AFPSCharacter, bPlayerDead);
 	DOREPLIFETIME(AFPSCharacter, DeathImpulse);
+	DOREPLIFETIME(AFPSCharacter, bHasHelmet);
 	DOREPLIFETIME_CONDITION(AFPSCharacter, ReplicatedSlot, COND_SkipOwner);
 }
 
@@ -1163,8 +1267,35 @@ void AFPSCharacter::UpdateThirdPersonWeapon(int32 InSlot)
 {
 	const AFPSWeapon* Weapon = Weapons.IsValidIndex(InSlot) ? Weapons[InSlot].Get() : nullptr;
 	UStaticMeshComponent* Source = Weapon ? Weapon->GetDisplayMeshComponent() : nullptr;
-	if (!Source || !Source->GetStaticMesh())
+
+	// Remove the previous gun's extra parts.
+	for (UStaticMeshComponent* Part : ThirdPersonParts)
 	{
+		if (Part)
+		{
+			Part->DestroyComponent();
+		}
+	}
+	ThirdPersonParts.Reset();
+
+	// Some guns are built from several parts attached under the display mesh (which may itself be empty).
+	TArray<USceneComponent*> SourceChildren;
+	if (Source)
+	{
+		Source->GetChildrenComponents(true, SourceChildren);
+	}
+	TArray<UStaticMeshComponent*> SourceParts;
+	for (USceneComponent* Child : SourceChildren)
+	{
+		UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(Child);
+		if (SM && SM->GetStaticMesh() && SM->GetOwner() == Weapon)
+		{
+			SourceParts.Add(SM);
+		}
+	}
+	if (!Source || (!Source->GetStaticMesh() && SourceParts.Num() == 0))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[TPGUN] %s slot %d: no display mesh (weapon=%s)"), *GetName(), InSlot, *GetNameSafe(Weapon));
 		ThirdPersonWeapon->SetStaticMesh(nullptr);
 		return;
 	}
@@ -1173,6 +1304,52 @@ void AFPSCharacter::UpdateThirdPersonWeapon(int32 InSlot)
 	const FTransform GunInHand = Source->GetComponentTransform().GetRelativeTransform(FirstPersonMesh->GetSocketTransform(Hand));
 	ThirdPersonWeapon->SetStaticMesh(Source->GetStaticMesh());
 	ThirdPersonWeapon->SetRelativeTransform(GunInHand);
+	for (UStaticMeshComponent* SourcePart : SourceParts)
+	{
+		UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(this);
+		Part->SetStaticMesh(SourcePart->GetStaticMesh());
+		for (int32 i = 0; i < SourcePart->GetNumMaterials(); ++i)
+		{
+			Part->SetMaterial(i, SourcePart->GetMaterial(i));
+		}
+		Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Part->SetOwnerNoSee(true);
+		Part->SetupAttachment(ThirdPersonWeapon);
+		Part->SetRelativeTransform(SourcePart->GetComponentTransform().GetRelativeTransform(Source->GetComponentTransform()));
+		Part->RegisterComponent();
+		ThirdPersonParts.Add(Part);
+	}
+	// Muzzle flash: same place on the gun as the first-person one.
+	if (!ThirdPersonMuzzle)
+	{
+		ThirdPersonMuzzle = NewObject<UStaticMeshComponent>(this);
+		ThirdPersonMuzzle->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		ThirdPersonMuzzle->SetOwnerNoSee(true);
+		ThirdPersonMuzzle->CastShadow = false;
+		ThirdPersonMuzzle->SetupAttachment(ThirdPersonWeapon);
+		ThirdPersonMuzzle->RegisterComponent();
+	}
+	ThirdPersonMuzzle->SetHiddenInGame(true);
+	UStaticMeshComponent* SourceFlash = Weapon->GetMuzzleFlashComponent();
+	if (SourceFlash && SourceFlash->GetStaticMesh() && !Weapon->IsMelee() && !Weapon->IsThrowable())
+	{
+		ThirdPersonMuzzle->SetStaticMesh(SourceFlash->GetStaticMesh());
+		ThirdPersonMuzzle->SetMaterial(0, SourceFlash->GetMaterial(0));
+		ThirdPersonMuzzle->SetRelativeTransform(SourceFlash->GetComponentTransform().GetRelativeTransform(Source->GetComponentTransform()));
+	}
+	else
+	{
+		ThirdPersonMuzzle->SetStaticMesh(nullptr);
+	}
+	for (int32 i = 0; Source->GetStaticMesh() && i < Source->GetNumMaterials(); ++i)
+	{
+		ThirdPersonWeapon->SetMaterial(i, Source->GetMaterial(i));
+	}
+	UE_LOG(LogTemp, Warning, TEXT("[TPGUN] %s slot %d mesh=%s parts=%d rel=%s attachedTo=%s socket=%s world=%s hand=%s visible=%d hiddenInGame=%d"),
+		*GetName(), InSlot, *GetNameSafe(Source->GetStaticMesh()), SourceParts.Num(), *GunInHand.ToString(),
+		*GetNameSafe(ThirdPersonWeapon->GetAttachParent()), *ThirdPersonWeapon->GetAttachSocketName().ToString(),
+		*ThirdPersonWeapon->GetComponentLocation().ToString(), *GetMesh()->GetSocketLocation(Hand).ToString(),
+		ThirdPersonWeapon->IsVisible(), ThirdPersonWeapon->bHiddenInGame);
 }
 
 void AFPSCharacter::OnRep_ReplicatedSlot()
@@ -1204,6 +1381,12 @@ void AFPSCharacter::StartRagdoll()
 		return;
 	}
 	bRagdolled = true;
+
+	// Death cry, heard by everyone nearby (and the dying player).
+	if (USoundBase* DeathSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Player/Death_Ouch.Death_Ouch")))
+	{
+		UGameplayStatics::PlaySoundAtLocation(this, DeathSound, GetActorLocation(), FRotator::ZeroRotator, 1.f, FMath::FRandRange(0.95f, 1.05f), 0.f, FPSGetAttenuation(300.f, 2500.f));
+	}
 	SetScoped(false);
 	if (CurrentWeapon)
 	{
@@ -1223,11 +1406,17 @@ void AFPSCharacter::StartRagdoll()
 	Body->SetVisibility(true, false);
 	Body->SetOwnerNoSee(false);
 	Body->SetCollisionProfileName(TEXT("Ragdoll"));
+	// Fast-moving ragdoll: sweep so it hits walls instead of passing through.
+	Body->SetAllUseCCD(true);
 	Body->SetAllBodiesSimulatePhysics(true);
 	Body->SetSimulatePhysics(true);
 	Body->WakeAllRigidBodies();
 	Body->bBlendPhysics = true;
-	Body->AddImpulse(FVector(DeathImpulse), NAME_None, true);
+	// Every bone gets the same velocity change, so the whole body is thrown along the killing shot.
+	// Whole body gets a light push; chest and head get the full blow, so the upper body is slammed back
+	// and the legs trail behind (falls over backwards instead of hopping).
+	Body->AddImpulseToAllBodiesBelow(FVector(DeathImpulse) * 0.3f, NAME_None, true, true);
+	Body->AddImpulseToAllBodiesBelow(FVector(DeathImpulse) * 0.8f, TEXT("spine_03"), true, true);
 	UE_LOG(LogTemp, Warning, TEXT("[DEATH] %s ragdoll physicsAsset=%s impulse=%s"), *GetName(), *GetNameSafe(Body->GetPhysicsAsset()), *FVector(DeathImpulse).ToString());
 
 	// Drop the gun.
@@ -1258,6 +1447,60 @@ void AFPSCharacter::NotifyHitMarker(bool bHeadshot)
 	else
 	{
 		ClientHitMarker(bHeadshot);
+	}
+}
+
+void AFPSCharacter::ServerReloadFX_Implementation()
+{
+	MulticastReloadFX();
+}
+
+void AFPSCharacter::MulticastReloadFX_Implementation()
+{
+	BodyReloadTime = GetWorld()->GetTimeSeconds();
+	// The reloading player already hears their own reload.
+	const AFPSWeapon* Weapon = Weapons.IsValidIndex(ReplicatedSlot) ? Weapons[ReplicatedSlot].Get() : nullptr;
+	if (!IsLocallyControlled() && Weapon && Weapon->GetReloadSound())
+	{
+		UGameplayStatics::PlaySoundAtLocation(this, Weapon->GetReloadSound(), GetActorLocation(), FRotator::ZeroRotator, 1.f, 1.f, 0.f, FPSGetAttenuation(150.f, 1200.f));
+	}
+}
+
+void AFPSCharacter::Helmet()
+{
+	const bool bOn = !bHasHelmet;
+	bHasHelmet = bOn;
+	if (!HasAuthority())
+	{
+		ServerSetHelmet(bOn);
+	}
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(-1, 3.f, FColor::Yellow, bOn ? TEXT("Helmet on") : TEXT("Helmet off"));
+	}
+}
+
+void AFPSCharacter::ServerSetHelmet_Implementation(bool bOn)
+{
+	bHasHelmet = bOn;
+}
+
+void AFPSCharacter::ClientTookHit_Implementation(bool bHeadshot)
+{
+	USoundBase* Sound = nullptr;
+	if (bHeadshot)
+	{
+		Sound = bHasHelmet
+			? LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Player/Hit_Head.Hit_Head"), nullptr, LOAD_NoWarn | LOAD_Quiet)
+			: LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Player/Hit_Headshot.Hit_Headshot"), nullptr, LOAD_NoWarn | LOAD_Quiet);
+	}
+	if (!Sound)
+	{
+		Sound = LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Player/Hit_Body.Hit_Body"), nullptr, LOAD_NoWarn | LOAD_Quiet);
+	}
+	if (Sound)
+	{
+		UGameplayStatics::PlaySound2D(this, Sound, 1.f, FMath::FRandRange(0.95f, 1.05f));
 	}
 }
 
@@ -1303,13 +1546,23 @@ void AFPSCharacter::ServerThrowGrenade_Implementation(int32 InSlot, FVector Loca
 
 void AFPSCharacter::MulticastShotFX_Implementation(int32 InSlot, const TArray<FVector>& Impacts)
 {
+	BodyFireTime = GetWorld()->GetTimeSeconds();
+	if (ThirdPersonMuzzle && ThirdPersonMuzzle->GetStaticMesh() && !IsLocallyControlled())
+	{
+		ThirdPersonMuzzle->SetRelativeRotation(ThirdPersonMuzzle->GetRelativeRotation() + FRotator(0.f, 0.f, FMath::FRandRange(40.f, 140.f)));
+		ThirdPersonMuzzle->SetHiddenInGame(false);
+		GetWorldTimerManager().SetTimer(TimerHandle_ThirdPersonMuzzle, FTimerDelegate::CreateWeakLambda(this, [this]() { if (ThirdPersonMuzzle) { ThirdPersonMuzzle->SetHiddenInGame(true); } }), 0.05f, false);
+	}
 	// The shooter already drew their own shot.
 	if (IsLocallyControlled() || !Weapons.IsValidIndex(InSlot))
 	{
 		return;
 	}
-	// The host's server trace already left bullet holes, so it only needs the sound.
-	Weapons[InSlot]->PlayRemoteShotFX(GetActorLocation() + FVector(0.f, 0.f, 60.f), HasAuthority() ? TArray<FVector>() : Impacts);
+	// Tracers start at the gun in this player's hands (seen by others), or around the chest if it has no muzzle.
+	const FVector Muzzle = (ThirdPersonMuzzle && ThirdPersonMuzzle->GetStaticMesh()) ? ThirdPersonMuzzle->GetComponentLocation()
+		: (ThirdPersonWeapon ? ThirdPersonWeapon->GetComponentLocation() : GetActorLocation() + FVector(0.f, 0.f, 50.f));
+	// The host's server trace already left bullet holes; it still draws tracers and blood.
+	Weapons[InSlot]->PlayRemoteShotFX(GetActorLocation() + FVector(0.f, 0.f, 60.f), Muzzle, Impacts, !HasAuthority());
 }
 
 void AFPSCharacter::Host()

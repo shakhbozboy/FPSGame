@@ -10,6 +10,7 @@
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
+#include "FPSMainMenu.h"
 
 AFPSGameMode::AFPSGameMode()
 {
@@ -47,10 +48,60 @@ void AFPSGameMode::PostLogin(APlayerController* NewPlayer)
 				Counts[OtherPS->Team]++;
 			}
 		}
-		PS->Team = Counts[1] < Counts[0] ? 1 : 0;
-		UE_LOG(LogTemp, Warning, TEXT("[NET] %s joined team %s (A=%d B=%d before)"), *PS->GetPlayerName(), PS->Team == 0 ? TEXT("A") : TEXT("B"), Counts[0], Counts[1]);
+		// Team picked in the menu (?Team=0|1) wins; otherwise go to the smaller team.
+		const bool bChosen = PS->Team == 0 || PS->Team == 1;
+		if (!bChosen)
+		{
+			PS->Team = Counts[1] < Counts[0] ? 1 : 0;
+		}
+		UE_LOG(LogTemp, Warning, TEXT("[NET] %s joined team %s%s (A=%d B=%d before)"), *PS->GetPlayerName(), PS->Team == 0 ? TEXT("A") : TEXT("B"), bChosen ? TEXT(" (chosen)") : TEXT(""), Counts[0], Counts[1]);
 	}
 	Super::PostLogin(NewPlayer);
+}
+
+FString AFPSGameMode::InitNewPlayer(APlayerController* NewPlayerController, const FUniqueNetIdRepl& UniqueId, const FString& Options, const FString& Portal)
+{
+	const FString Result = Super::InitNewPlayer(NewPlayerController, UniqueId, Options, Portal);
+	if (AFPSPlayerState* PS = NewPlayerController ? NewPlayerController->GetPlayerState<AFPSPlayerState>() : nullptr)
+	{
+		const int32 Wanted = UGameplayStatics::GetIntOption(Options, TEXT("Team"), -1);
+		if (Wanted == 0 || Wanted == 1)
+		{
+			PS->Team = Wanted;
+		}
+	}
+	return Result;
+}
+
+bool AFPSGameMode::IsMenuMode() const
+{
+	if (GetNetMode() != NM_Standalone)
+	{
+		return false;
+	}
+	for (const TCHAR* Flag : { TEXT("NoMenu"), TEXT("GrenadeTest"), TEXT("DeathTest"), TEXT("SniperTest"), TEXT("GunAngleLog"), TEXT("NetTest") })
+	{
+		if (FParse::Param(FCommandLine::Get(), Flag))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void AFPSGameMode::HandleStartingNewPlayer_Implementation(APlayerController* NewPlayer)
+{
+	if (!IsMenuMode() || !NewPlayer || !NewPlayer->IsLocalController())
+	{
+		Super::HandleStartingNewPlayer_Implementation(NewPlayer);
+		return;
+	}
+	// Menu: no pawn; the camera looks over the map from above the player start.
+	if (AActor* Start = FindPlayerStart(NewPlayer))
+	{
+		NewPlayer->SetInitialLocationAndRotation(Start->GetActorLocation() + FVector(-900.f, 0.f, 450.f), FRotator(-18.f, 0.f, 0.f));
+	}
+	SFPSMainMenu::Show(NewPlayer);
 }
 
 void AFPSGameMode::RestartPlayer(AController* NewPlayer)

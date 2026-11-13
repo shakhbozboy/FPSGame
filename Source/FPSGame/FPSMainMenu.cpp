@@ -1,0 +1,392 @@
+#include "FPSMainMenu.h"
+#include "FPSBackendSubsystem.h"
+#include "Engine/GameInstance.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/Engine.h"
+#include "GameFramework/PlayerController.h"
+#include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "Styling/CoreStyle.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SSpacer.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Text/STextBlock.h"
+
+namespace
+{
+	TSharedPtr<SFPSMainMenu> GMenu;
+
+	const FLinearColor PanelColor(0.02f, 0.025f, 0.03f, 0.92f);
+	const FLinearColor TeamAColor(0.25f, 0.55f, 1.f);
+	const FLinearColor TeamBColor(1.f, 0.45f, 0.2f);
+
+	FSlateFontInfo Font(int32 Size, bool bBold = false)
+	{
+		return FCoreStyle::GetDefaultFontStyle(bBold ? "Bold" : "Regular", Size);
+	}
+
+	FString CleanOption(FString Value)
+	{
+		// '?', '=' and '#' would break the travel URL.
+		for (const TCHAR* Bad : { TEXT("?"), TEXT("="), TEXT("#"), TEXT(" ") })
+		{
+			Value.ReplaceInline(Bad, TEXT("_"));
+		}
+		return Value.Left(24);
+	}
+}
+
+void SFPSMainMenu::Show(APlayerController* InPC)
+{
+	if (!InPC || !GEngine || !GEngine->GameViewport)
+	{
+		return;
+	}
+	if (GMenu.IsValid())
+	{
+		GEngine->GameViewport->RemoveViewportWidgetContent(GMenu.ToSharedRef());
+	}
+	GMenu = SNew(SFPSMainMenu).OwnerPC(InPC);
+	GEngine->GameViewport->AddViewportWidgetContent(GMenu.ToSharedRef(), 100);
+
+	FInputModeUIOnly Mode;
+	Mode.SetWidgetToFocus(GMenu);
+	Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+	InPC->SetInputMode(Mode);
+	InPC->bShowMouseCursor = true;
+
+	if (UFPSBackendSubsystem* B = GMenu->Backend())
+	{
+		B->RefreshServers();
+	}
+}
+
+void SFPSMainMenu::Close()
+{
+	if (GEngine && GEngine->GameViewport && GMenu.IsValid())
+	{
+		GEngine->GameViewport->RemoveViewportWidgetContent(GMenu.ToSharedRef());
+	}
+	if (APlayerController* P = PC.Get())
+	{
+		P->SetInputMode(FInputModeGameOnly());
+		P->bShowMouseCursor = false;
+	}
+	GMenu.Reset();
+}
+
+UFPSBackendSubsystem* SFPSMainMenu::Backend() const
+{
+	const APlayerController* P = PC.Get();
+	UGameInstance* GI = P ? P->GetGameInstance() : nullptr;
+	return GI ? GI->GetSubsystem<UFPSBackendSubsystem>() : nullptr;
+}
+
+FString SFPSMainMenu::TravelOptions() const
+{
+	FString Options;
+	if (Team == 0 || Team == 1)
+	{
+		Options += FString::Printf(TEXT("?Team=%d"), Team);
+	}
+	const FString Name = NameBox.IsValid() ? CleanOption(NameBox->GetText().ToString().TrimStartAndEnd()) : FString();
+	if (!Name.IsEmpty())
+	{
+		Options += TEXT("?Name=") + Name;
+	}
+	return Options;
+}
+
+void SFPSMainMenu::Construct(const FArguments& InArgs)
+{
+	PC = InArgs._OwnerPC;
+
+	auto MakeButton = [](const FText& Label, FOnClicked OnClicked, int32 Size = 14)
+	{
+		return SNew(SButton)
+			.HAlign(HAlign_Center)
+			.VAlign(VAlign_Center)
+			.ContentPadding(FMargin(18.f, 8.f))
+			.OnClicked(OnClicked)
+			[
+				SNew(STextBlock).Text(Label).Font(Font(Size, true))
+			];
+	};
+
+	auto TeamButton = [this](int32 Value, const FText& Label, FLinearColor Color)
+	{
+		return SNew(SButton)
+			.HAlign(HAlign_Center)
+			.VAlign(VAlign_Center)
+			.ContentPadding(FMargin(14.f, 8.f))
+			.ButtonColorAndOpacity_Lambda([this, Value, Color]() { return Team == Value ? Color : FLinearColor(0.18f, 0.18f, 0.2f); })
+			.OnClicked_Lambda([this, Value]() { Team = Value; return FReply::Handled(); })
+			[
+				SNew(STextBlock).Text(Label).Font(Font(14, true))
+				.ColorAndOpacity_Lambda([this, Value]() { return FSlateColor(Team == Value ? FLinearColor::White : FLinearColor(0.75f, 0.75f, 0.75f)); })
+			];
+	};
+
+	ChildSlot
+	[
+		SNew(SOverlay)
+		+ SOverlay::Slot()
+		[
+			SNew(SBorder)
+			.BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+			.BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.45f))
+		]
+		+ SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+		[
+			SNew(SBox).WidthOverride(620.f)
+			[
+				SNew(SBorder)
+				.BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+				.BorderBackgroundColor(PanelColor)
+				.Padding(28.f)
+				[
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0, 0, 0, 18)
+					[
+						SNew(STextBlock).Text(FText::FromString(TEXT("FPS GAME"))).Font(Font(34, true))
+					]
+					// Name
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 12)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+						[
+							SNew(SBox).WidthOverride(90.f)[ SNew(STextBlock).Text(FText::FromString(TEXT("Name"))).Font(Font(14)) ]
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f)
+						[
+							SAssignNew(NameBox, SEditableTextBox)
+							.Text(FText::FromString(FPlatformProcess::ComputerName()))
+							.Font(Font(14))
+						]
+					]
+					// Team
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 18)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+						[
+							SNew(SBox).WidthOverride(90.f)[ SNew(STextBlock).Text(FText::FromString(TEXT("Team"))).Font(Font(14)) ]
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0, 0, 6, 0)[ TeamButton(0, FText::FromString(TEXT("Team A")), TeamAColor) ]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6, 0)[ TeamButton(1, FText::FromString(TEXT("Team B")), TeamBColor) ]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6, 0, 0, 0)[ TeamButton(-1, FText::FromString(TEXT("Auto")), FLinearColor(0.35f, 0.65f, 0.35f)) ]
+					]
+					// Servers
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+						[
+							SNew(STextBlock).Text(FText::FromString(TEXT("Servers"))).Font(Font(16, true))
+						]
+						+ SHorizontalBox::Slot().AutoWidth()
+						[
+							MakeButton(FText::FromString(TEXT("Refresh")), FOnClicked::CreateSP(this, &SFPSMainMenu::OnRefresh), 12)
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight()
+					[
+						SNew(SBox).HeightOverride(200.f)
+						[
+							SNew(SBorder)
+							.BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+							.BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.35f))
+							.Padding(6.f)
+							[
+								SNew(SScrollBox)
+								+ SScrollBox::Slot()[ SAssignNew(ServerList, SVerticalBox) ]
+							]
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 14)
+					[
+						SAssignNew(StatusText, STextBlock).Font(Font(11)).ColorAndOpacity(FLinearColor(1.f, 0.85f, 0.4f))
+					]
+					// Join by IP
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 18)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+						[
+							SNew(SBox).WidthOverride(90.f)[ SNew(STextBlock).Text(FText::FromString(TEXT("IP"))).Font(Font(14)) ]
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0, 0, 10, 0)
+						[
+							SAssignNew(IpBox, SEditableTextBox).HintText(FText::FromString(TEXT("192.168.1.10"))).Font(Font(14))
+						]
+						+ SHorizontalBox::Slot().AutoWidth()
+						[
+							MakeButton(FText::FromString(TEXT("Join IP")), FOnClicked::CreateSP(this, &SFPSMainMenu::OnJoinIp))
+						]
+					]
+					// Host / Quit
+					+ SVerticalBox::Slot().AutoHeight()
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0, 0, 8, 0)
+						[
+							MakeButton(FText::FromString(TEXT("Host game")), FOnClicked::CreateSP(this, &SFPSMainMenu::OnHost), 16)
+						]
+						+ SHorizontalBox::Slot().AutoWidth()
+						[
+							MakeButton(FText::FromString(TEXT("Quit")), FOnClicked::CreateSP(this, &SFPSMainMenu::OnQuit), 16)
+						]
+					]
+				]
+			]
+		]
+	];
+
+	RebuildServerList();
+	RegisterActiveTimer(0.5f, FWidgetActiveTimerDelegate::CreateSP(this, &SFPSMainMenu::Poll));
+}
+
+EActiveTimerReturnType SFPSMainMenu::Poll(double InCurrentTime, float InDeltaTime)
+{
+	RebuildServerList();
+	return EActiveTimerReturnType::Continue;
+}
+
+void SFPSMainMenu::RebuildServerList()
+{
+	const UFPSBackendSubsystem* B = Backend();
+	if (StatusText.IsValid())
+	{
+		const TArray<FString> Lines = B ? B->GetStatusLines() : TArray<FString>();
+		// First line is the status/error message; numbered lines are the server list (shown below instead).
+		FString Status;
+		if (Lines.Num() > 0 && Lines[0].Len() > 0 && !FChar::IsDigit(Lines[0][0]))
+		{
+			Status = Lines[0];
+		}
+		StatusText->SetText(FText::FromString(Status));
+	}
+
+	const TArray<FBackendServerEntry> Servers = B ? B->GetServers() : TArray<FBackendServerEntry>();
+	FString Key;
+	for (const FBackendServerEntry& S : Servers)
+	{
+		Key += FString::Printf(TEXT("%s|%s|%d|%d;"), *S.Name, *S.Endpoint(), S.Players, S.MaxPlayers);
+	}
+	if (Key == ServersKey && ServerList->NumSlots() > 0)
+	{
+		return;
+	}
+	ServersKey = Key;
+	ServerList->ClearChildren();
+	if (Servers.Num() == 0)
+	{
+		ServerList->AddSlot().AutoHeight().Padding(4.f)
+		[
+			SNew(STextBlock).Text(FText::FromString(TEXT("No servers yet - press Refresh, or host your own."))).Font(Font(12)).ColorAndOpacity(FLinearColor(0.7f, 0.7f, 0.7f))
+		];
+		return;
+	}
+	for (int32 i = 0; i < Servers.Num(); ++i)
+	{
+		const FBackendServerEntry& S = Servers[i];
+		const bool bFull = S.MaxPlayers > 0 && S.Players >= S.MaxPlayers;
+		ServerList->AddSlot().AutoHeight().Padding(2.f)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(4, 0)
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight()[ SNew(STextBlock).Text(FText::FromString(S.Name)).Font(Font(13, true)) ]
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					SNew(STextBlock)
+					.Text(FText::FromString(FString::Printf(TEXT("%s   %d/%d players   %s"), *S.Map, S.Players, S.MaxPlayers, *S.Endpoint())))
+					.Font(Font(11)).ColorAndOpacity(FLinearColor(0.7f, 0.7f, 0.7f))
+				]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[
+				SNew(SButton)
+				.IsEnabled(!bFull)
+				.ContentPadding(FMargin(16.f, 6.f))
+				.OnClicked(FOnClicked::CreateSP(this, &SFPSMainMenu::OnJoinServer, i))
+				[
+					SNew(STextBlock).Text(FText::FromString(bFull ? TEXT("Full") : TEXT("Join"))).Font(Font(13, true))
+				]
+			]
+		];
+	}
+}
+
+FReply SFPSMainMenu::OnRefresh()
+{
+	if (UFPSBackendSubsystem* B = Backend())
+	{
+		B->RefreshServers();
+	}
+	return FReply::Handled();
+}
+
+FReply SFPSMainMenu::OnHost()
+{
+	APlayerController* P = PC.Get();
+	if (!P)
+	{
+		return FReply::Handled();
+	}
+	const FString Options = TEXT("listen") + TravelOptions();
+	UE_LOG(LogTemp, Warning, TEXT("[MENU] host TestMap ?%s"), *Options);
+	Close();
+	UGameplayStatics::OpenLevel(P, FName(TEXT("/Game/Maps/TestMap")), true, Options);
+	return FReply::Handled();
+}
+
+FReply SFPSMainMenu::OnJoinIp()
+{
+	APlayerController* P = PC.Get();
+	const FString Address = IpBox.IsValid() ? IpBox->GetText().ToString().TrimStartAndEnd() : FString();
+	if (!P || Address.IsEmpty())
+	{
+		if (StatusText.IsValid())
+		{
+			StatusText->SetText(FText::FromString(TEXT("Type the host's IP address first")));
+		}
+		return FReply::Handled();
+	}
+	const FString URL = Address + TravelOptions();
+	UE_LOG(LogTemp, Warning, TEXT("[MENU] join %s"), *URL);
+	Close();
+	P->ClientTravel(URL, TRAVEL_Absolute);
+	return FReply::Handled();
+}
+
+FReply SFPSMainMenu::OnJoinServer(int32 Index)
+{
+	APlayerController* P = PC.Get();
+	const UFPSBackendSubsystem* B = Backend();
+	if (!P || !B || !B->GetServers().IsValidIndex(Index))
+	{
+		return FReply::Handled();
+	}
+	const FString URL = B->GetServers()[Index].Endpoint() + TravelOptions();
+	UE_LOG(LogTemp, Warning, TEXT("[MENU] join server %s"), *URL);
+	Close();
+	P->ClientTravel(URL, TRAVEL_Absolute);
+	return FReply::Handled();
+}
+
+FReply SFPSMainMenu::OnQuit()
+{
+	if (APlayerController* P = PC.Get())
+	{
+		UKismetSystemLibrary::QuitGame(P, P, EQuitPreference::Quit, false);
+	}
+	return FReply::Handled();
+}
