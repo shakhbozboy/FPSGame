@@ -1,0 +1,33 @@
+[Unit]
+Description=FPSGame headless game server (UDP 7777, registers with fps-backend)
+After=network-online.target fps-backend.service
+Wants=network-online.target
+
+[Service]
+User=fpsgame
+Group=fpsgame
+WorkingDirectory=/home/fpsgame
+Environment=HOME=/home/fpsgame
+# Defaults; override in /etc/fps-gameserver.env (one VAR=value per line).
+Environment=PORT=7777
+Environment=PUBLIC_ADDRESS=192.168.10.226
+Environment="SERVER_NAME=FPSGame server"
+EnvironmentFile=-/etc/fps-gameserver.env
+# A normal (Game target) Linux build run as a listen server with no renderer or sound.
+# -HeadlessHost keeps the server's own player out of the game (see AFPSGameMode::IsHeadlessHost).
+# The backend sees this server as 127.0.0.1, so PUBLIC_ADDRESS is what players are sent to.
+ExecStart=/home/fpsgame/current/FPSGame.sh /Game/Maps/TestMap?listen -port=${PORT} -HeadlessHost -nullrhi -nosound -unattended -stdout -FullStdOutLogOutput -Backend=http://127.0.0.1:8080 -PublicAddress=${PUBLIC_ADDRESS} "-ServerName=${SERVER_NAME}"
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=5
+MemoryMax=4G
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/fpsgame
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

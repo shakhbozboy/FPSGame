@@ -1,4 +1,5 @@
 #include "FPSBackendSubsystem.h"
+#include "FPSGameMode.h"
 #include "HttpModule.h"
 #include "Interfaces/IHttpResponse.h"
 #include "Dom/JsonObject.h"
@@ -7,6 +8,7 @@
 #include "Engine/World.h"
 #include "Engine/GameInstance.h"
 #include "GameFramework/GameStateBase.h"
+#include "GameFramework/PlayerState.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/CommandLine.h"
@@ -128,8 +130,19 @@ void UFPSBackendSubsystem::SendHeartbeat()
 		return;
 	}
 	const AGameStateBase* GameState = World->GetGameState();
-	int32 Players = GameState ? GameState->PlayerArray.Num() : 0;
-	if (World->GetNetMode() == NM_ListenServer)
+	int32 Players = 0;
+	if (GameState)
+	{
+		for (const APlayerState* PS : GameState->PlayerArray)
+		{
+			// The headless host's own spectator is not a player.
+			if (PS && !PS->IsOnlyASpectator())
+			{
+				++Players;
+			}
+		}
+	}
+	if (World->GetNetMode() == NM_ListenServer && !AFPSGameMode::IsHeadlessHost(World))
 	{
 		// The host's own player counts too; on a dedicated server there is no local player.
 		Players = FMath::Max(Players, 1);

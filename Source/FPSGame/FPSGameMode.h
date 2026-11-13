@@ -22,6 +22,12 @@ public:
 	// Started on its own (not hosting or joined, no test flags): show the start menu instead of playing.
 	bool IsMenuMode() const;
 
+	// A listen server with nobody sitting at it (-HeadlessHost, or no renderer such as -nullrhi),
+	// used to run an always-on server from a normal game build. Its own player is a hidden
+	// spectator: no team, no pawn, not counted as a player.
+	static bool IsHeadlessHost(const UWorld* World);
+	bool IsHeadlessHostPlayer(const AController* Controller) const;
+
 	void OnPlayerDied(AController* PlayerController, AController* Killer = nullptr);
 
 	// True when both controllers are on the same team (and are different players).

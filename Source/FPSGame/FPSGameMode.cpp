@@ -11,6 +11,9 @@
 #include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
 #include "FPSMainMenu.h"
+#include "Misc/App.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 
 AFPSGameMode::AFPSGameMode()
 {
@@ -34,8 +37,31 @@ void AFPSGameMode::StartPlay()
 	}
 }
 
+bool AFPSGameMode::IsHeadlessHost(const UWorld* World)
+{
+	return World && World->GetNetMode() == NM_ListenServer
+		&& (FParse::Param(FCommandLine::Get(), TEXT("HeadlessHost")) || !FApp::CanEverRender());
+}
+
+bool AFPSGameMode::IsHeadlessHostPlayer(const AController* Controller) const
+{
+	return Controller && Controller->IsLocalController() && IsHeadlessHost(GetWorld());
+}
+
 void AFPSGameMode::PostLogin(APlayerController* NewPlayer)
 {
+	if (IsHeadlessHostPlayer(NewPlayer))
+	{
+		if (AFPSPlayerState* PS = NewPlayer->GetPlayerState<AFPSPlayerState>())
+		{
+			PS->Team = -1;
+			PS->SetIsSpectator(true);
+			PS->SetIsOnlyASpectator(true);
+		}
+		UE_LOG(LogTemp, Warning, TEXT("[NET] headless host: server's own player is a hidden spectator"));
+		Super::PostLogin(NewPlayer);
+		return;
+	}
 	// Put the new player on the smaller team before they spawn.
 	if (AFPSPlayerState* PS = NewPlayer ? NewPlayer->GetPlayerState<AFPSPlayerState>() : nullptr)
 	{
@@ -91,6 +117,10 @@ bool AFPSGameMode::IsMenuMode() const
 
 void AFPSGameMode::HandleStartingNewPlayer_Implementation(APlayerController* NewPlayer)
 {
+	if (IsHeadlessHostPlayer(NewPlayer))
+	{
+		return; // no pawn for the headless server's own player
+	}
 	if (!IsMenuMode() || !NewPlayer || !NewPlayer->IsLocalController())
 	{
 		Super::HandleStartingNewPlayer_Implementation(NewPlayer);
@@ -106,6 +136,10 @@ void AFPSGameMode::HandleStartingNewPlayer_Implementation(APlayerController* New
 
 void AFPSGameMode::RestartPlayer(AController* NewPlayer)
 {
+	if (IsHeadlessHostPlayer(NewPlayer))
+	{
+		return; // also skipped when a new round respawns everyone
+	}
 	const AFPSPlayerState* PS = NewPlayer ? NewPlayer->GetPlayerState<AFPSPlayerState>() : nullptr;
 	AActor* Start = FindPlayerStart(NewPlayer);
 	if (!PS || PS->Team < 0 || !Start)

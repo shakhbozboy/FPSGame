@@ -68,3 +68,18 @@ bash Backend/update.sh
 
 It pulls, runs clippy and the tests, builds, restarts the service and checks `/health`.
 If the new version is unhealthy, the previous one is restored. Logs: `journalctl -u fps-backend -f`.
+
+## Always-on game server on this machine
+
+The game itself can also run here, headless, so there is always a server to join.
+It is a normal Linux build of the game started as a listen server with `-HeadlessHost`
+(the server's own player is a hidden spectator, not a player).
+
+1. On the Windows PC: install the UE 5.8 Linux cross-compile toolchain, then in the editor
+   *Platforms > Linux > Package Project* with the **Development** configuration.
+2. Copy the resulting `Linux` folder (zipped is fine) to this machine.
+3. `bash Backend/deploy/install-gameserver.sh /path/to/Linux.zip`
+
+It runs as the `fps-gameserver` service from `/home/fpsgame/current`, on UDP 7777, and registers
+with the backend as `192.168.10.226:7777`. Settings (`PORT`, `PUBLIC_ADDRESS`, `SERVER_NAME`)
+go in `/etc/fps-gameserver.env`. Logs: `journalctl -u fps-gameserver -f`.
