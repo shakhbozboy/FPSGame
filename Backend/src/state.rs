@@ -37,6 +37,8 @@ pub struct GameServer {
     pub token: Uuid,
     pub name: String,
     pub address: String,
+    /// Host's LAN address, handed to players who come from the same public IP (same NAT).
+    pub local_address: String,
     pub port: u16,
     pub map: String,
     pub players: u32,
@@ -109,10 +111,40 @@ impl Backend {
         let id = Uuid::new_v4();
         let token = Uuid::new_v4();
         self.servers.insert(id, GameServer {
-            id, token, name, address, port, map, players: 0, max_players: max_players.max(1),
+            id, token, name, address, local_address: String::new(), port, map, players: 0, max_players: max_players.max(1),
             last_seen: now, reservations: Vec::new(),
         });
         (id, token)
+    }
+
+    pub fn set_local_address(&mut self, id: Uuid, local_address: String) {
+        if let Some(s) = self.servers.get_mut(&id) {
+            s.local_address = local_address;
+        }
+    }
+
+    /// Address a player at `peer` should use for a server: its LAN address when the player
+    /// shares the host's public IP (a public address behind NAT is usually unreachable from inside).
+    pub fn address_for(&self, address: &str, local_address: &str, peer: &str) -> String {
+        if !local_address.is_empty() && address == peer { local_address.to_string() } else { address.to_string() }
+    }
+
+    /// Rewrites a matched "addr:port" endpoint for the requesting player.
+    pub fn endpoint_for(&self, endpoint: &str, peer: &str) -> String {
+        self.servers.values()
+            .find(|s| s.endpoint() == endpoint)
+            .map(|s| format!("{}:{}", self.address_for(&s.address, &s.local_address, peer), s.port))
+            .unwrap_or_else(|| endpoint.to_string())
+    }
+
+    pub fn list_servers_for(&self, peer: &str) -> Vec<ServerInfo> {
+        let mut list = self.list_servers();
+        for info in &mut list {
+            if let Some(s) = self.servers.get(&info.id) {
+                info.address = self.address_for(&s.address, &s.local_address, peer);
+            }
+        }
+        list
     }
 
     fn server_mut(&mut self, id: Uuid, token: Uuid) -> Result<&mut GameServer, AuthError> {

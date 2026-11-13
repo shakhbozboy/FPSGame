@@ -6,15 +6,16 @@
 mod state;
 
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
 use serde_json::json;
-use state::{AuthError, Backend, Config};
+use state::{AuthError, Backend, Config, TicketStatus};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -34,6 +35,9 @@ struct RegisterRequest {
     max_players: u32,
     /// Address players should connect to. Defaults to the address the request came from.
     address: Option<String>,
+    /// Host's LAN address, used by players behind the same NAT.
+    #[serde(default)]
+    local_address: Option<String>,
 }
 
 fn default_map() -> String {
@@ -71,14 +75,19 @@ async fn health(State(b): State<Shared>) -> impl IntoResponse {
     Json(json!({"ok": true, "servers": b.list_servers().len(), "queue": b.queue_len()}))
 }
 
-async fn list_servers(State(b): State<Shared>) -> impl IntoResponse {
-    Json(b.lock().unwrap().list_servers())
+async fn list_servers(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> impl IntoResponse {
+    Json(b.lock().unwrap().list_servers_for(&peer.ip().to_string()))
 }
 
 async fn register(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(req): Json<RegisterRequest>) -> impl IntoResponse {
     let address = req.address.filter(|a| !a.trim().is_empty()).unwrap_or_else(|| peer.ip().to_string());
     let name = if req.name.trim().is_empty() { format!("Server {address}") } else { req.name.chars().take(48).collect() };
-    let (id, token) = b.lock().unwrap().register_server(name.clone(), address.clone(), req.port, req.map, req.max_players.min(64), Instant::now());
+    let mut backend = b.lock().unwrap();
+    let (id, token) = backend.register_server(name.clone(), address.clone(), req.port, req.map, req.max_players.min(64), Instant::now());
+    if let Some(local) = req.local_address.filter(|a| !a.trim().is_empty()) {
+        backend.set_local_address(id, local.trim().chars().take(64).collect());
+    }
+    drop(backend);
     tracing::info!(%id, %name, endpoint = %format!("{address}:{}", req.port), "server registered");
     Json(json!({"id": id, "token": token, "heartbeat_secs": 5}))
 }
@@ -107,8 +116,13 @@ async fn enqueue(State(b): State<Shared>, Json(req): Json<QueueRequest>) -> impl
     Json(json!({"ticket": ticket, "poll_secs": 1}))
 }
 
-async fn poll(State(b): State<Shared>, Path(ticket): Path<Uuid>) -> Response {
-    match b.lock().unwrap().poll(ticket, Instant::now()) {
+async fn poll(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(ticket): Path<Uuid>) -> Response {
+    let mut b = b.lock().unwrap();
+    match b.poll(ticket, Instant::now()) {
+        Some(TicketStatus::Matched { address, server_name }) => {
+            let address = b.endpoint_for(&address, &peer.ip().to_string());
+            Json(TicketStatus::Matched { address, server_name }).into_response()
+        }
         Some(status) => Json(status).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"error": "unknown or expired ticket"}))).into_response(),
     }
@@ -133,6 +147,24 @@ pub fn router(shared: Shared) -> Router {
         .route("/matchmaking/:ticket", get(poll))
         .route("/matchmaking/:ticket", delete(cancel))
         .with_state(shared)
+        .layer(middleware::from_fn(log_request))
+}
+
+/// Logs every request: method, path, client, status and duration.
+async fn log_request(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.to_string()).unwrap_or_default();
+    let started = Instant::now();
+    let response = next.run(req).await;
+    let status = response.status().as_u16();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if response.status().is_success() {
+        tracing::debug!(%method, %path, %peer, status, ms, "request");
+    } else {
+        tracing::warn!(%method, %path, %peer, status, ms, "request failed");
+    }
+    response
 }
 
 #[tokio::main]

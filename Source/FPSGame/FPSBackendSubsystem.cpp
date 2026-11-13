@@ -16,6 +16,59 @@
 #include "TimerManager.h"
 #include "HAL/PlatformMisc.h"
 #include "Misc/ConfigCacheIni.h"
+#include "SocketSubsystem.h"
+#include "Sockets.h"
+#include "IPAddress.h"
+
+namespace
+{
+	/** LAN IP of the adapter this machine uses to reach the backend (no packets are sent). */
+	FString FindLocalAddressToward(const FString& BackendUrl)
+	{
+		ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+		if (!SS)
+		{
+			return FString();
+		}
+		FString Host = BackendUrl;
+		Host.RemoveFromStart(TEXT("http://"));
+		Host.RemoveFromStart(TEXT("https://"));
+		Host.Split(TEXT("/"), &Host, nullptr);
+		Host.Split(TEXT(":"), &Host, nullptr);
+
+		TSharedPtr<FInternetAddr> Remote = SS->GetAddressFromString(Host);
+		if (!Remote.IsValid())
+		{
+			const FAddressInfoResult Info = SS->GetAddressInfo(*Host, nullptr, EAddressInfoFlags::Default, NAME_None);
+			if (Info.Results.Num() > 0)
+			{
+				Remote = Info.Results[0].Address;
+			}
+		}
+		FString Result;
+		if (Remote.IsValid())
+		{
+			Remote->SetPort(9);
+			if (FSocket* Socket = SS->CreateSocket(NAME_DGram, TEXT("LocalAddrProbe"), Remote->GetProtocolType()))
+			{
+				if (Socket->Connect(*Remote))
+				{
+					const TSharedRef<FInternetAddr> Local = SS->CreateInternetAddr();
+					Socket->GetAddress(*Local);
+					Result = Local->ToString(false);
+				}
+				SS->DestroySocket(Socket);
+			}
+		}
+		if (Result.IsEmpty() || Result == TEXT("0.0.0.0"))
+		{
+			bool bCanBindAll = false;
+			const TSharedRef<FInternetAddr> Local = SS->GetLocalHostAddr(*GLog, bCanBindAll);
+			Result = Local->ToString(false);
+		}
+		return Result;
+	}
+}
 
 namespace
 {
@@ -102,6 +155,12 @@ void UFPSBackendSubsystem::StartHosting(UWorld* World)
 	{
 		Body->SetStringField(TEXT("address"), PublicAddress);
 	}
+	const FString LocalAddress = FindLocalAddressToward(BackendUrl);
+	if (!LocalAddress.IsEmpty())
+	{
+		Body->SetStringField(TEXT("local_address"), LocalAddress);
+	}
+	UE_LOG(LogTemp, Warning, TEXT("[BACKEND] registering, local address %s"), *LocalAddress);
 
 	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequest(TEXT("POST"), TEXT("/servers/register"), ToJson(Body));
 	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, Name](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)

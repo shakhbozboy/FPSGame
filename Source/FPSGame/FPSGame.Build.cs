@@ -6,7 +6,7 @@ public class FPSGame : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
-		PublicDependencyModuleNames.AddRange(new string[] {
+		PublicDependencyModuleNames.AddRange(new string[] { "Sockets",
 			"Core",
 			"CoreUObject",
 			"Engine", "AIModule", "PhysicsCore", "HTTP", "Json",
