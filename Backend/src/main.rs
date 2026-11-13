@@ -84,8 +84,12 @@ async fn register(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
     let name = if req.name.trim().is_empty() { format!("Server {address}") } else { req.name.chars().take(48).collect() };
     let mut backend = b.lock().unwrap();
     let (id, token) = backend.register_server(name.clone(), address.clone(), req.port, req.map, req.max_players.min(64), Instant::now());
-    if let Some(local) = req.local_address.filter(|a| !a.trim().is_empty()) {
-        backend.set_local_address(id, local.trim().chars().take(64).collect());
+    // Only trust a LAN address from the host itself (its registered address is the address it is
+    // connecting from) and only if it is private, so nobody can redirect another network's players.
+    if address == peer.ip().to_string() {
+        if let Some(local) = req.local_address.as_deref().and_then(|a| a.trim().parse::<std::net::IpAddr>().ok()).filter(is_lan_ip) {
+            backend.set_local_address(id, local.to_string());
+        }
     }
     drop(backend);
     tracing::info!(%id, %name, endpoint = %format!("{address}:{}", req.port), "server registered");
@@ -150,6 +154,13 @@ pub fn router(shared: Shared) -> Router {
         .layer(middleware::from_fn(log_request))
 }
 
+fn is_lan_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
 /// Logs every request: method, path, client, status and duration.
 async fn log_request(req: Request, next: Next) -> Response {
     let method = req.method().clone();
@@ -201,4 +212,19 @@ async fn main() {
         })
         .await
         .unwrap();
+}
+
+#[cfg(test)]
+mod lan_ip_tests {
+    use super::is_lan_ip;
+
+    #[test]
+    fn accepts_only_private_addresses() {
+        for ok in ["192.168.1.5", "10.0.0.2", "172.27.24.2", "127.0.0.1", "169.254.1.1", "fd00::1", "fe80::1"] {
+            assert!(is_lan_ip(&ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["8.8.8.8", "1.2.3.4", "2001:4860::1"] {
+            assert!(!is_lan_ip(&bad.parse().unwrap()), "{bad}");
+        }
+    }
 }
