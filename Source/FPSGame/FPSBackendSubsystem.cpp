@@ -13,6 +13,7 @@
 #include "Misc/Parse.h"
 #include "TimerManager.h"
 #include "HAL/PlatformMisc.h"
+#include "Misc/ConfigCacheIni.h"
 
 namespace
 {
@@ -37,7 +38,9 @@ namespace
 void UFPSBackendSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	// Command line (-Backend=...) wins, then Config/DefaultGame.ini [FPSBackend] Url=..., then localhost.
 	BackendUrl = TEXT("http://127.0.0.1:8080");
+	GConfig->GetString(TEXT("FPSBackend"), TEXT("Url"), BackendUrl, GGameIni);
 	FParse::Value(FCommandLine::Get(), TEXT("Backend="), BackendUrl);
 	BackendUrl.RemoveFromEnd(TEXT("/"));
 }
