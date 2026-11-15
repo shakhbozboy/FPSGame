@@ -9,7 +9,7 @@ class SVerticalBox;
 class STextBlock;
 class UFPSBackendSubsystem;
 
-// Start menu: pick a name and team, then host, join a server from the backend list, or join by IP.
+// Start menu: pick a name and team, then host (online or LAN), join a server from the list, or join by IP.
 // The choices travel to the server as URL options (?Team=0|1&Name=...).
 class SFPSMainMenu : public SCompoundWidget
 {
@@ -38,6 +38,10 @@ private:
 
 	FReply OnRefresh();
 	FReply OnHost();
+	FReply OnHostLan();
+	// Opens the game map as a listen server (the host plays too).
+	void StartListenServer();
+	bool bStartingLan = false;
 	FReply OnJoinIp();
 	FReply OnJoinServer(int32 Index);
 	FReply OnQuit();

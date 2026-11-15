@@ -89,6 +89,7 @@ void AFPSGrenade::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifet
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(AFPSGrenade, ReplicatedMesh);
 	DOREPLIFETIME(AFPSGrenade, ReplicatedFlashMaterial);
+	DOREPLIFETIME(AFPSGrenade, ExplosionSound);
 }
 
 void AFPSGrenade::OnRep_Visuals()
@@ -129,6 +130,11 @@ void AFPSGrenade::MulticastExplodeFX_Implementation()
 {
 	Spin = FRotator::ZeroRotator;
 	Body->SetHiddenInGame(true);
+	if (!ExplosionSound)
+	{
+		// Fallback in case the reference has not replicated yet.
+		ExplosionSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Weapons/Grenade_Explode.Grenade_Explode"), nullptr, LOAD_NoWarn | LOAD_Quiet);
+	}
 	if (ExplosionSound)
 	{
 		// Real explosion recording: normal pitch, loud up close and heard far away.

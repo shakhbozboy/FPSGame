@@ -24,6 +24,8 @@
 #include "Animation/AnimSequence.h"
 #include "Misc/Paths.h"
 #include "FPSBodyAnimInstance.h"
+#include "FPSGrenadeNotifies.h"
+#include "Animation/AnimMontage.h"
 #include "FPSSound.h"
 #include "Sound/SoundBase.h"
 #include "Components/PoseableMeshComponent.h"
@@ -128,6 +130,56 @@ void AFPSCharacter::BeginPlay()
 		At(31.f, [this, Button]() { LaunchCharacter(GetActorForwardVector() * 600.f, true, false); Button(true, false); });
 		At(36.f, [Button]() { Button(true, true); });
 		At(37.f, [this, Button]() { LaunchCharacter(FVector(0.f, 0.f, 420.f), false, true); Button(true, false); });
+		At(42.f, [this]() { UE_LOG(LogTemp, Warning, TEXT("[GRENADE] test done")); if (FParse::Param(FCommandLine::Get(), TEXT("TestExit"))) { FGenericPlatformMisc::RequestExit(false); } });
+		// Count is finite now: give the test enough grenades, from the start.
+		At(1.f, [this]() { EquipSlot(6); for (AFPSWeapon* W : Weapons) { if (W && W->IsThrowable()) { W->DebugSetGrenadeCount(20); } } });
+	}
+
+	if (FParse::Param(FCommandLine::Get(), TEXT("KnifeTest")))
+	{
+		// Knife: dummy in front, then slash x3 (alternating), stab, inspect cancelled by a slash, holster mid-stab, quit.
+		auto At = [this](float Time, TFunction<void()> Action)
+		{
+			FTimerHandle Handle;
+			GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [Action]() { Action(); }), Time, false);
+		};
+		auto Knife = [this](bool bPrimary)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[KNIFE] test %s t=%.3f state=%s"), bPrimary ? TEXT("LMB") : TEXT("RMB"), GetWorld()->TimeSeconds,
+				CurrentWeapon ? *UEnum::GetValueAsString(CurrentWeapon->GetKnifeState()) : TEXT("-"));
+			if (CurrentWeapon && CurrentWeapon->IsMelee()) { CurrentWeapon->SetKnifeButton(bPrimary, true); CurrentWeapon->SetKnifeButton(bPrimary, false); }
+		};
+		At(2.f, [this]() { SpawnDummy(0); });
+		// Stand 50 cm in front of the dummy, facing it (bBehind: 50 cm behind it, facing the same way).
+		auto PlaceAtDummy = [this](bool bBehind)
+		{
+			for (TActorIterator<AFPSTargetDummy> It(GetWorld()); It; ++It)
+			{
+				const FVector Fwd = It->GetActorForwardVector().GetSafeNormal2D();
+				const FVector At = It->GetActorLocation() + (bBehind ? -Fwd : Fwd) * 50.f;
+				SetActorLocation(FVector(At.X, At.Y, GetActorLocation().Z), false, nullptr, ETeleportType::TeleportPhysics);
+				const FRotator Face = (bBehind ? Fwd : -Fwd).Rotation();
+				if (Controller) { Controller->SetControlRotation(FRotator(-5.f, Face.Yaw, 0.f)); }
+				SetActorRotation(FRotator(0.f, Face.Yaw, 0.f));
+				UE_LOG(LogTemp, Warning, TEXT("[KNIFE] test placed %s dummy %s"), bBehind ? TEXT("behind") : TEXT("in front of"), *It->GetName());
+				return;
+			}
+		};
+		At(2.5f, [PlaceAtDummy]() { PlaceAtDummy(false); });
+		At(3.f, [this]() { EquipSlot(4); });
+		At(3.8f, [this]() { UE_LOG(LogTemp, Warning, TEXT("[KNIFE] test speed=%.0f (guns %.0f)"), GetCharacterMovement()->MaxWalkSpeed, RunSpeed); });
+		At(4.f, [Knife]() { Knife(true); });
+		At(4.1f, [Knife]() { Knife(true); }); // inside cooldown: must be ignored
+		At(4.6f, [Knife]() { Knife(true); });
+		At(5.2f, [Knife]() { Knife(true); });
+		At(6.f, [Knife]() { Knife(false); });
+		At(7.3f, [PlaceAtDummy]() { PlaceAtDummy(true); });
+		At(7.5f, [Knife]() { Knife(false); }); // backstab
+		At(9.f, [this]() { Inspect(); UE_LOG(LogTemp, Warning, TEXT("[KNIFE] test inspect state=%s"), *UEnum::GetValueAsString(CurrentWeapon->GetKnifeState())); });
+		At(9.5f, [Knife]() { Knife(true); }); // cancels the inspect
+		At(10.f, [Knife]() { Knife(false); });
+		At(10.15f, [this]() { UE_LOG(LogTemp, Warning, TEXT("[KNIFE] test switch mid-stab")); EquipSlot(0); });
+		At(12.f, [this]() { UE_LOG(LogTemp, Warning, TEXT("[KNIFE] test done")); FGenericPlatformMisc::RequestExit(false); });
 	}
 
 	if (FParse::Param(FCommandLine::Get(), TEXT("SniperTest")))
@@ -280,6 +332,10 @@ void AFPSCharacter::EquipSlot(int32 Slot)
 	{
 		return;
 	}
+	if (Weapons[Slot]->IsThrowable() && Weapons[Slot]->GetGrenadeCount() == 0)
+	{
+		return; // None of that grenade type left.
+	}
 
 	SetScoped(false);
 	if (CurrentWeapon)
@@ -337,6 +393,10 @@ void AFPSCharacter::OnSecondaryPressed()
 	{
 		CurrentWeapon->SetGrenadeButton(false, true);
 	}
+	else if (CurrentWeapon && CurrentWeapon->IsMelee())
+	{
+		if (!bPlayerDead) { CurrentWeapon->SetKnifeButton(false, true); }
+	}
 	else
 	{
 		ToggleScope();
@@ -348,6 +408,10 @@ void AFPSCharacter::OnSecondaryReleased()
 	if (CurrentWeapon && CurrentWeapon->IsThrowable())
 	{
 		CurrentWeapon->SetGrenadeButton(false, false);
+	}
+	else if (CurrentWeapon && CurrentWeapon->IsMelee())
+	{
+		CurrentWeapon->SetKnifeButton(false, false);
 	}
 }
 
@@ -372,10 +436,12 @@ void AFPSCharacter::UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionR
 	}
 
 	const EGrenadeState State = CurrentWeapon->GetGrenadeState();
-	if ((int32)State != LastGrenadeState)
+	// Throwing and Release are one continuous swing (the release frame is inside it).
+	const int32 PoseState = State == EGrenadeState::Release ? (int32)EGrenadeState::Throwing : (int32)State;
+	if (PoseState != LastGrenadeState)
 	{
 		// Every state starts from wherever the arm is now, so nothing pops.
-		LastGrenadeState = (int32)State;
+		LastGrenadeState = PoseState;
 		ThrowPoseStartLocation = ThrowPoseLocation;
 		ThrowPoseStartRotation = ThrowPoseRotation;
 	}
@@ -384,18 +450,37 @@ void AFPSCharacter::UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionR
 	const float Over = FMath::Clamp((CurrentWeapon->GetGrenadePower() - 0.2f) / 0.8f, 0.f, 1.f);
 	FVector TargetLocation = FVector::ZeroVector;
 	FRotator TargetRotation = FRotator::ZeroRotator;
-	const float T = CurrentWeapon->GetGrenadeStateAlpha();
+	float T = CurrentWeapon->GetGrenadeStateAlpha();
+	if (State == EGrenadeState::Throwing || State == EGrenadeState::Release)
+	{
+		// One swing across both states: the release lands where it does in the montage.
+		const float Release = CurrentWeapon->GetReleaseDelay(CurrentWeapon->GetThrowMode(), true);
+		const float Recover = CurrentWeapon->GetRecoverDelay(CurrentWeapon->GetThrowMode(), true);
+		const float Elapsed = CurrentWeapon->GetGrenadeStateTime() + (State == EGrenadeState::Release ? Release : 0.f);
+		T = FMath::Clamp(Elapsed / FMath::Max(Recover, 0.01f), 0.f, 1.f);
+	}
 	float Curve = T;
 	switch (State)
 	{
+	case EGrenadeState::Idle:
+	{
+		// Hold pose: grenade in the right hand, arm slightly lowered, a slow idle sway.
+		const UFPSGrenadeData* D = CurrentWeapon->GetGrenadeData();
+		const float Phase = MotionTime * D->IdleSwaySpeed * UE_TWO_PI;
+		TargetLocation = FVector(0.f, 0.f, -3.f) + FVector(0.f, FMath::Sin(Phase * 0.5f), FMath::Sin(Phase)) * D->IdleSwayAmount;
+		TargetRotation = FRotator(-4.f, 0.f, 0.f);
+		Curve = FMath::InterpEaseInOut(0.f, 1.f, FMath::Min(CurrentWeapon->GetGrenadeStateTime() / 0.25f, 1.f), 2.f);
+		break;
+	}
 	case EGrenadeState::PinPull:
-	case EGrenadeState::Hold:
-		// Overhand: arm raised up and back (kept on screen), grenade tipped back.
+	case EGrenadeState::Holding:
+		// Overhand: arm raised up and back (kept on screen), grenade tipped back. Underhand: low and forward.
 		TargetLocation = FMath::Lerp(FVector(4.f, 2.f, -14.f), FVector(-6.f, 7.f, 14.f), Over);
 		TargetRotation = FRotator(-25.f, 0.f, 5.f) + (FRotator(24.f, 6.f, 12.f) - FRotator(-25.f, 0.f, 5.f)) * Over;
 		Curve = FMath::InterpEaseInOut(0.f, 1.f, T, 2.f);
 		break;
-	case EGrenadeState::Throw:
+	case EGrenadeState::Throwing:
+	case EGrenadeState::Release:
 	{
 		// Overhand: whips forward over the head and finishes low in front.
 		TargetLocation = FMath::Lerp(FVector(22.f, -3.f, 10.f), FVector(26.f, -7.f, 2.f), Over);
@@ -405,12 +490,12 @@ void AFPSCharacter::UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionR
 		Curve = 1.f + 2.7f * U * U * U + 1.7f * U * U;
 		break;
 	}
-	case EGrenadeState::PostThrow:
+	case EGrenadeState::Recover:
 		TargetLocation = FVector(10.f, -4.f, -28.f);
 		TargetRotation = FRotator(-38.f, -8.f, 0.f);
 		Curve = FMath::InterpEaseInOut(0.f, 1.f, T, 2.f);
 		break;
-	case EGrenadeState::Equip:
+	case EGrenadeState::Draw:
 		Curve = 1.f - FMath::Pow(1.f - T, 3.f);
 		break;
 	default:
@@ -422,6 +507,82 @@ void AFPSCharacter::UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionR
 	ThrowPoseRotation = ThrowPoseStartRotation + (TargetRotation - ThrowPoseStartRotation) * Curve;
 	MotionLocation += ThrowPoseLocation;
 	MotionRotation += ThrowPoseRotation;
+}
+
+void AFPSCharacter::UpdateKnifePose(FVector& MotionLocation, FRotator& MotionRotation)
+{
+	const UFPSKnifeData* D = CurrentWeapon->GetKnifeData();
+	// Hold: subtle breathing; at full run the arm sits a little lower (walk bob comes from UpdateViewmodelMotion).
+	const float Breath = FMath::Sin(MotionTime * D->BreathSpeed * UE_TWO_PI);
+	const float RunAlpha = FMath::Clamp(GetVelocity().Size2D() / FMath::Max(D->MoveSpeed * D->SpeedUnitScale, 1.f), 0.f, 1.f);
+	MotionLocation += FVector(0.f, 0.f, Breath * D->BreathAmount - RunAlpha * RunAlpha * D->RunLowerAmount);
+	MotionRotation += FRotator(Breath * D->BreathAmount, 0.f, 0.f);
+
+	struct FKey { float T; FVector L; FRotator R; };
+	auto Sample = [&](const FKey* Keys, int32 Num, float T, float Mirror)
+	{
+		for (int32 i = 0; i + 1 < Num; ++i)
+		{
+			if (T <= Keys[i + 1].T)
+			{
+				const float A = (T - Keys[i].T) / FMath::Max(Keys[i + 1].T - Keys[i].T, KINDA_SMALL_NUMBER);
+				const float S = A * A * (3.f - 2.f * A);
+				FVector L = FMath::Lerp(Keys[i].L, Keys[i + 1].L, S);
+				FRotator R = Keys[i].R + (Keys[i + 1].R - Keys[i].R) * S;
+				// Mirrored for the right-to-left slash.
+				L.Y *= Mirror;
+				R.Yaw *= Mirror;
+				R.Roll *= Mirror;
+				MotionLocation += L;
+				MotionRotation += R;
+				return;
+			}
+		}
+	};
+	// Keys in fractions of the attack, location (fwd, right, up), rotation.
+	static const FKey SlashKeys[] = {
+		{ 0.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
+		{ 0.22f, FVector(-3.f, 7.f, 7.f), FRotator(12.f, 18.f, 28.f) },
+		{ 0.50f, FVector(14.f, -15.f, -7.f), FRotator(-16.f, -38.f, -42.f) },
+		{ 1.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
+	};
+	static const FKey StabKeys[] = {
+		{ 0.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
+		{ 0.30f, FVector(-9.f, 3.f, 4.f), FRotator(8.f, 6.f, 10.f) },   // wind-up: pulled back
+		{ 0.42f, FVector(22.f, -3.f, 1.f), FRotator(-6.f, -4.f, 0.f) }, // thrust
+		{ 0.60f, FVector(18.f, -2.f, 0.f), FRotator(-4.f, -3.f, 0.f) },
+		{ 1.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
+	};
+	static const FKey InspectKeys[] = {
+		{ 0.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
+		{ 0.20f, FVector(4.f, -6.f, 6.f), FRotator(10.f, -25.f, 0.f) },
+		{ 0.50f, FVector(4.f, -6.f, 6.f), FRotator(10.f, -25.f, 180.f) }, // flipped in the hand
+		{ 0.80f, FVector(4.f, -6.f, 6.f), FRotator(10.f, -25.f, 360.f) },
+		{ 1.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 360.f) },
+	};
+	const EKnifeState State = CurrentWeapon->GetKnifeState();
+	const EKnifeAttack Attack = CurrentWeapon->GetKnifeAttack();
+	const float T = CurrentWeapon->GetKnifeStateAlpha();
+	if (State == EKnifeState::Inspect)
+	{
+		Sample(InspectKeys, UE_ARRAY_COUNT(InspectKeys), T, 1.f);
+	}
+	else if (Attack == EKnifeAttack::Stab)
+	{
+		Sample(StabKeys, UE_ARRAY_COUNT(StabKeys), T, 1.f);
+	}
+	else if (Attack == EKnifeAttack::SlashA || Attack == EKnifeAttack::SlashB)
+	{
+		Sample(SlashKeys, UE_ARRAY_COUNT(SlashKeys), T, Attack == EKnifeAttack::SlashB ? -1.f : 1.f);
+	}
+}
+
+void AFPSCharacter::Inspect()
+{
+	if (CurrentWeapon && CurrentWeapon->IsMelee() && !bPlayerDead)
+	{
+		CurrentWeapon->KnifeInspect();
+	}
 }
 
 void AFPSCharacter::ToggleScope()
@@ -557,6 +718,10 @@ void AFPSCharacter::OnWeaponReloadStarted()
 
 UAnimationAsset* AFPSCharacter::GetActiveIdleAnim() const
 {
+	if (CurrentWeapon && CurrentWeapon->IsThrowable() && CurrentWeapon->GetGrenadeData()->FirstPersonHoldLoop)
+	{
+		return CurrentWeapon->GetGrenadeData()->FirstPersonHoldLoop;
+	}
 	return CurrentWeapon && CurrentWeapon->GetIdleAnim() ? CurrentWeapon->GetIdleAnim() : FirstPersonIdleAnim.Get();
 }
 
@@ -621,6 +786,7 @@ void AFPSCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCompon
 		}
 		if (ThirdPersonAction) EnhancedInput->BindAction(ThirdPersonAction, ETriggerEvent::Started, this, &AFPSCharacter::ThirdPerson);
 		if (LastWeaponAction)EnhancedInput->BindAction(LastWeaponAction, ETriggerEvent::Started, this, &AFPSCharacter::EquipLastWeapon);
+		if (InspectAction) EnhancedInput->BindAction(InspectAction, ETriggerEvent::Started, this, &AFPSCharacter::Inspect);
 		if (WalkAction)
 		{
 			EnhancedInput->BindAction(WalkAction, ETriggerEvent::Started, this, &AFPSCharacter::StartWalk);
@@ -721,22 +887,26 @@ void AFPSCharacter::Tick(float DeltaSeconds)
 		MotionRotation += FRotator(4.f * Lift, 3.f * Lift, -14.f * Lift);
 	}
 	{
-		// Scope zoom: quick ease-out FOV change; breathing sway while scoped (less when crouched).
+		// Scope zoom: quick ease-out FOV change. No breathing sway: the scoped view stays still.
 		const float ZoomAlpha = FMath::Clamp((GetWorld()->TimeSeconds - ZoomStartTime) / 0.1f, 0.f, 1.f);
 		const float Eased = 1.f - FMath::Square(1.f - ZoomAlpha);
 		FirstPersonCamera->SetFieldOfView(FMath::Lerp(ZoomFromFOV, ZoomToFOV, Eased));
-		const float SwayScale = bScoped ? (GetCharacterMovement()->IsCrouching() ? 0.4f : 1.f) : 0.f;
-		const float Time = GetWorld()->TimeSeconds;
-		ScopeSway = FRotator(FMath::Sin(Time * 1.3f) * 0.05f, FMath::Sin(Time * 0.8f + 1.f) * 0.07f, 0.f) * SwayScale;
+		ScopeSway = FRotator::ZeroRotator;
 		const float BaseSpeed = bIsWalking ? WalkSpeed : RunSpeed;
-		GetCharacterMovement()->MaxWalkSpeed = BaseSpeed * (CurrentWeapon ? CurrentWeapon->GetMoveSpeedScale(bScoped) : 1.f);
+		if (CurrentWeapon && CurrentWeapon->IsMelee())
+		{
+			// Knife out: faster than any gun; walking keeps the same walk/run ratio.
+			const UFPSKnifeData* KD = CurrentWeapon->GetKnifeData();
+			GetCharacterMovement()->MaxWalkSpeed = KD->MoveSpeed * KD->SpeedUnitScale * (bIsWalking ? WalkSpeed / FMath::Max(RunSpeed, 1.f) : 1.f);
+		}
+		else
+		{
+			GetCharacterMovement()->MaxWalkSpeed = BaseSpeed * (CurrentWeapon ? CurrentWeapon->GetMoveSpeedScale(bScoped) : 1.f);
+		}
 	}
 	if (CurrentWeapon && CurrentWeapon->IsMelee())
 	{
-		// Knife slash: the whole arm thrusts forward and sweeps left; the knife stays fixed in the hand.
-		const float Swing = CurrentWeapon->GetSwingAmount();
-		MotionLocation += FVector(14.f, -10.f, 3.f) * Swing;
-		MotionRotation += FRotator(-6.f, -25.f, -20.f) * Swing;
+		UpdateKnifePose(MotionLocation, MotionRotation);
 	}
 	const FQuat MotionQuat = MotionRotation.Quaternion();
 	const FVector AnchorLocation = FirstPersonMeshBaseLocation + GetViewmodelOffset() + GunKick;
@@ -1141,6 +1311,10 @@ void AFPSCharacter::StartFire()
 	{
 		CurrentWeapon->SetGrenadeButton(true, true);
 	}
+	else if (CurrentWeapon && CurrentWeapon->IsMelee())
+	{
+		CurrentWeapon->SetKnifeButton(true, true);
+	}
 	else if (CurrentWeapon)
 	{
 		CurrentWeapon->StartFire();
@@ -1152,6 +1326,10 @@ void AFPSCharacter::StopFire()
 	if (CurrentWeapon && CurrentWeapon->IsThrowable())
 	{
 		CurrentWeapon->SetGrenadeButton(true, false);
+	}
+	else if (CurrentWeapon && CurrentWeapon->IsMelee())
+	{
+		CurrentWeapon->SetKnifeButton(true, false);
 	}
 	else if (CurrentWeapon)
 	{
@@ -1189,6 +1367,17 @@ float AFPSCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEv
 		const FPointDamageEvent& Point = static_cast<const FPointDamageEvent&>(DamageEvent);
 		const float Relative = Point.HitInfo.ImpactPoint.Z - GetActorLocation().Z;
 		ClientTookHit(Relative > GetCapsuleComponent()->GetScaledCapsuleHalfHeight() - 25.f);
+	}
+	if (ActualDamage > 0.f)
+	{
+		// Direction indicator: the shooter for bullets/knife, the grenade itself for explosions.
+		const APawn* Attacker = EventInstigator ? EventInstigator->GetPawn() : nullptr;
+		const bool bExplosion = DamageEvent.IsOfType(FRadialDamageEvent::ClassID);
+		const AActor* Source = (bExplosion && DamageCauser) ? DamageCauser : Attacker ? static_cast<const AActor*>(Attacker) : DamageCauser;
+		if (Source && Source != this)
+		{
+			ClientDamageFrom(Source->GetActorLocation());
+		}
 	}
 	if (bScoped && ActualDamage > 0.f)
 	{
@@ -1232,6 +1421,8 @@ void AFPSCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	DOREPLIFETIME(AFPSCharacter, DeathImpulse);
 	DOREPLIFETIME(AFPSCharacter, bHasHelmet);
 	DOREPLIFETIME_CONDITION(AFPSCharacter, ReplicatedSlot, COND_SkipOwner);
+	DOREPLIFETIME_CONDITION(AFPSCharacter, bRepGrenadePinPulled, COND_SkipOwner);
+	DOREPLIFETIME_CONDITION(AFPSCharacter, RepGrenadeThrowMode, COND_SkipOwner);
 }
 
 void AFPSCharacter::NotifyControllerChanged()
@@ -1303,7 +1494,23 @@ void AFPSCharacter::UpdateThirdPersonWeapon(int32 InSlot)
 	static const FName Hand(TEXT("hand_r"));
 	const FTransform GunInHand = Source->GetComponentTransform().GetRelativeTransform(FirstPersonMesh->GetSocketTransform(Hand));
 	ThirdPersonWeapon->SetStaticMesh(Source->GetStaticMesh());
-	ThirdPersonWeapon->SetRelativeTransform(GunInHand);
+	ThirdPersonWeapon->SetHiddenInGame(false);
+	const FName GrenadeSocket = Weapon->IsThrowable() ? Weapon->GetGrenadeData()->ThirdPersonHandSocket
+		: Weapon->IsMelee() ? Weapon->GetKnifeData()->ThirdPersonHandSocket : NAME_None;
+	if (!GrenadeSocket.IsNone() && GetMesh()->DoesSocketExist(GrenadeSocket))
+	{
+		// A dedicated grenade socket on the body places it exactly; no copy of the first-person grip needed.
+		ThirdPersonWeapon->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, GrenadeSocket);
+		ThirdPersonWeapon->SetRelativeTransform(FTransform::Identity);
+	}
+	else
+	{
+		if (ThirdPersonWeapon->GetAttachSocketName() != Hand)
+		{
+			ThirdPersonWeapon->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, Hand);
+		}
+		ThirdPersonWeapon->SetRelativeTransform(GunInHand);
+	}
 	for (UStaticMeshComponent* SourcePart : SourceParts)
 	{
 		UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(this);
@@ -1388,6 +1595,22 @@ void AFPSCharacter::StartRagdoll()
 		UGameplayStatics::PlaySoundAtLocation(this, DeathSound, GetActorLocation(), FRotator::ZeroRotator, 1.f, FMath::FRandRange(0.95f, 1.05f), 0.f, FPSGetAttenuation(300.f, 2500.f));
 	}
 	SetScoped(false);
+	for (AFPSWeapon* Weapon : Weapons)
+	{
+		if (Weapon && Weapon->IsThrowable())
+		{
+			// Death cancels any pin pull / throw in progress, on every machine (no late projectile, no stuck state).
+			Weapon->CancelGrenade();
+		}
+		if (Weapon && Weapon->IsMelee())
+		{
+			Weapon->CancelKnife(); // No hit lands after death.
+		}
+	}
+	GetWorldTimerManager().ClearTimer(TimerHandle_TPGrenadeRelease);
+	GetWorldTimerManager().ClearTimer(TimerHandle_TPGrenadeShow);
+	GetWorldTimerManager().ClearTimer(TimerHandle_KnifeStabHit);
+	bRepGrenadePinPulled = false;
 	if (CurrentWeapon)
 	{
 		CurrentWeapon->StopFire();
@@ -1513,6 +1736,13 @@ void AFPSCharacter::ServerEquipSlot_Implementation(int32 InSlot)
 {
 	if (Weapons.IsValidIndex(InSlot))
 	{
+		for (int32 i = 0; i < Weapons.Num(); ++i)
+		{
+			if (i != InSlot && Weapons[i] && Weapons[i]->IsMelee())
+			{
+				Weapons[i]->ServerCancelKnife();
+			}
+		}
 		ReplicatedSlot = InSlot;
 		UpdateThirdPersonWeapon(InSlot);
 	}
@@ -1528,20 +1758,20 @@ void AFPSCharacter::ServerFireShots_Implementation(int32 InSlot, FVector EyeLoca
 	MulticastShotFX(InSlot, Impacts);
 }
 
-void AFPSCharacter::ServerMelee_Implementation(int32 InSlot, FVector EyeLocation, FVector Direction)
+int32 AFPSCharacter::GetHeldKind() const
 {
-	if (Weapons.IsValidIndex(InSlot) && !bPlayerDead)
+	const int32 Slot = IsLocallyControlled() ? GetWeaponSlot(CurrentWeapon) : ReplicatedSlot;
+	const AFPSWeapon* Weapon = Weapons.IsValidIndex(Slot) ? Weapons[Slot].Get() : CurrentWeapon.Get();
+	if (!Weapon)
 	{
-		Weapons[InSlot]->MeleeHit(EyeLocation, Direction, GetController());
+		return 0;
 	}
+	return Weapon->IsMelee() ? 1 : (Weapon->IsThrowable() ? 2 : 0);
 }
 
-void AFPSCharacter::ServerThrowGrenade_Implementation(int32 InSlot, FVector Location, FVector Velocity)
+void AFPSCharacter::MulticastActionFX_Implementation(bool bThrow)
 {
-	if (Weapons.IsValidIndex(InSlot) && !bPlayerDead)
-	{
-		Weapons[InSlot]->SpawnGrenade(Location, Velocity, GetController());
-	}
+	(bThrow ? BodyThrowTime : BodyMeleeTime) = GetWorld()->GetTimeSeconds();
 }
 
 void AFPSCharacter::MulticastShotFX_Implementation(int32 InSlot, const TArray<FVector>& Impacts)
@@ -1605,4 +1835,11 @@ void AFPSCharacter::FindMatch()
 void AFPSCharacter::CancelMatch()
 {
 	if (UFPSBackendSubsystem* Backend = GetBackend(this)) { Backend->CancelMatch(); }
+}
+
+void AFPSCharacter::ClientDamageFrom_Implementation(FVector_NetQuantize SourceLocation)
+{
+	const float Now = GetWorld()->GetTimeSeconds();
+	DamageIndicators.RemoveAll([Now](const FDamageIndicator& D) { return Now - D.Time > DamageIndicatorDuration; });
+	DamageIndicators.Add({ SourceLocation, Now });
 }

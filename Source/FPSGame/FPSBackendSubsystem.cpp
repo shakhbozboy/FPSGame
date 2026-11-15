@@ -19,6 +19,8 @@
 #include "SocketSubsystem.h"
 #include "Sockets.h"
 #include "IPAddress.h"
+#include "Misc/Paths.h"
+#include "HAL/PlatformProcess.h"
 
 namespace
 {
@@ -72,6 +74,42 @@ namespace
 
 namespace
 {
+	// "/servers" JSON -> entries. LanIp: the LAN backend's address; a host on that PC registered as loopback,
+	// so players elsewhere on the network reach it at the address that answered discovery.
+	bool ParseServerList(const FHttpResponsePtr& Response, TArray<FBackendServerEntry>& Out, const FString& LanIp = FString())
+	{
+		TArray<TSharedPtr<FJsonValue>> List;
+		if (!Response.IsValid() || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Response->GetContentAsString()), List))
+		{
+			return false;
+		}
+		for (const TSharedPtr<FJsonValue>& Value : List)
+		{
+			const TSharedPtr<FJsonObject> Obj = Value.IsValid() ? Value->AsObject() : nullptr;
+			if (!Obj.IsValid())
+			{
+				continue;
+			}
+			FBackendServerEntry& Entry = Out.AddDefaulted_GetRef();
+			Obj->TryGetStringField(TEXT("id"), Entry.Id);
+			Entry.Name = Obj->GetStringField(TEXT("name"));
+			Entry.Address = Obj->GetStringField(TEXT("address"));
+			Entry.Port = Obj->GetIntegerField(TEXT("port"));
+			Entry.Map = Obj->GetStringField(TEXT("map"));
+			Entry.Players = Obj->GetIntegerField(TEXT("players"));
+			Entry.MaxPlayers = Obj->GetIntegerField(TEXT("max_players"));
+			if (!LanIp.IsEmpty())
+			{
+				Entry.bLan = true;
+				if (Entry.Address.StartsWith(TEXT("127.")) || Entry.Address == TEXT("0.0.0.0") || Entry.Address == TEXT("::1"))
+				{
+					Entry.Address = LanIp;
+				}
+			}
+		}
+		return true;
+	}
+
 	TSharedPtr<FJsonObject> ParseObject(const FHttpResponsePtr& Response)
 	{
 		TSharedPtr<FJsonObject> Object;
@@ -98,19 +136,34 @@ void UFPSBackendSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	GConfig->GetString(TEXT("FPSBackend"), TEXT("Url"), BackendUrl, GGameIni);
 	FParse::Value(FCommandLine::Get(), TEXT("Backend="), BackendUrl);
 	BackendUrl.RemoveFromEnd(TEXT("/"));
+	GConfig->GetString(TEXT("FPSBackend"), TEXT("LanBackendUrl"), LocalBackendUrl, GGameIni);
+	GConfig->GetInt(TEXT("FPSBackend"), TEXT("DiscoveryPort"), DiscoveryPort, GGameIni);
+	GConfig->GetFloat(TEXT("FPSBackend"), TEXT("DiscoverySeconds"), DiscoverySeconds, GGameIni);
 }
 
 void UFPSBackendSubsystem::Deinitialize()
 {
 	StopHosting();
 	CancelMatch();
+	FTSTicker::GetCoreTicker().RemoveTicker(DiscoveryTicker);
+	if (DiscoverySocket)
+	{
+		ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(DiscoverySocket);
+		DiscoverySocket = nullptr;
+	}
+	StopLanBackend();
 	Super::Deinitialize();
 }
 
 TSharedRef<IHttpRequest, ESPMode::ThreadSafe> UFPSBackendSubsystem::MakeRequest(const FString& Verb, const FString& Path, const FString& Body)
 {
+	return MakeRequestTo(BackendUrl, Verb, Path, Body);
+}
+
+TSharedRef<IHttpRequest, ESPMode::ThreadSafe> UFPSBackendSubsystem::MakeRequestTo(const FString& BaseUrl, const FString& Verb, const FString& Path, const FString& Body)
+{
 	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
-	Request->SetURL(BackendUrl + Path);
+	Request->SetURL(BaseUrl + Path);
 	Request->SetVerb(Verb);
 	Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
 	Request->SetTimeout(5.f);
@@ -155,20 +208,20 @@ void UFPSBackendSubsystem::StartHosting(UWorld* World)
 	{
 		Body->SetStringField(TEXT("address"), PublicAddress);
 	}
-	const FString LocalAddress = FindLocalAddressToward(BackendUrl);
+	const FString LocalAddress = FindLocalAddressToward(HostingUrl());
 	if (!LocalAddress.IsEmpty())
 	{
 		Body->SetStringField(TEXT("local_address"), LocalAddress);
 	}
 	UE_LOG(LogTemp, Warning, TEXT("[BACKEND] registering, local address %s"), *LocalAddress);
 
-	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequest(TEXT("POST"), TEXT("/servers/register"), ToJson(Body));
+	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequestTo(HostingUrl(), TEXT("POST"), TEXT("/servers/register"), ToJson(Body));
 	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, Name](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)
 	{
 		const TSharedPtr<FJsonObject> Json = ParseObject(Response);
 		if (!bOk || !Json.IsValid() || !Json->TryGetStringField(TEXT("id"), ServerId))
 		{
-			SetStatus(FString::Printf(TEXT("Could not register with backend %s (is it running?)"), *BackendUrl));
+			SetStatus(FString::Printf(TEXT("Could not register with backend %s (is it running?)"), *HostingUrl()));
 			return;
 		}
 		Json->TryGetStringField(TEXT("token"), ServerToken);
@@ -210,7 +263,7 @@ void UFPSBackendSubsystem::SendHeartbeat()
 	const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
 	Body->SetStringField(TEXT("token"), ServerToken);
 	Body->SetNumberField(TEXT("players"), Players);
-	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequest(TEXT("POST"), FString::Printf(TEXT("/servers/%s/heartbeat"), *ServerId), ToJson(Body));
+	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequestTo(HostingUrl(), TEXT("POST"), FString::Printf(TEXT("/servers/%s/heartbeat"), *ServerId), ToJson(Body));
 	Request->OnProcessRequestComplete().BindWeakLambda(this, [this](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)
 	{
 		if (bOk && Response.IsValid() && Response->GetResponseCode() == 404)
@@ -237,7 +290,7 @@ void UFPSBackendSubsystem::StopHosting()
 	{
 		const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
 		Body->SetStringField(TEXT("token"), ServerToken);
-		MakeRequest(TEXT("POST"), FString::Printf(TEXT("/servers/%s/unregister"), *ServerId), ToJson(Body))->ProcessRequest();
+		MakeRequestTo(HostingUrl(), TEXT("POST"), FString::Printf(TEXT("/servers/%s/unregister"), *ServerId), ToJson(Body))->ProcessRequest();
 		ServerId.Empty();
 	}
 }
@@ -247,35 +300,37 @@ void UFPSBackendSubsystem::StopHosting()
 void UFPSBackendSubsystem::RefreshServers()
 {
 	SetStatus(TEXT("Fetching server list..."));
+	DiscoverLan();
 	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequest(TEXT("GET"), TEXT("/servers"));
 	Request->OnProcessRequestComplete().BindWeakLambda(this, [this](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)
 	{
-		TArray<TSharedPtr<FJsonValue>> List;
-		if (!bOk || !Response.IsValid() || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Response->GetContentAsString()), List))
+		TArray<FBackendServerEntry> Fetched;
+		if (!bOk || !ParseServerList(Response, Fetched))
 		{
-			SetStatus(FString::Printf(TEXT("Backend %s not reachable"), *BackendUrl));
+			RemoteServers.Reset();
+			RebuildServerList();
+			SetStatus(LanServers.Num() > 0 ? FString::Printf(TEXT("Backend %s not reachable - showing LAN games"), *BackendUrl)
+				: FString::Printf(TEXT("Backend %s not reachable - looking for LAN games..."), *BackendUrl));
 			return;
 		}
-		Servers.Reset();
-		for (const TSharedPtr<FJsonValue>& Value : List)
-		{
-			const TSharedPtr<FJsonObject> Obj = Value->AsObject();
-			if (!Obj.IsValid())
-			{
-				continue;
-			}
-			FBackendServerEntry& Entry = Servers.AddDefaulted_GetRef();
-			Entry.Name = Obj->GetStringField(TEXT("name"));
-			Entry.Address = Obj->GetStringField(TEXT("address"));
-			Entry.Port = Obj->GetIntegerField(TEXT("port"));
-			Entry.Map = Obj->GetStringField(TEXT("map"));
-			Entry.Players = Obj->GetIntegerField(TEXT("players"));
-			Entry.MaxPlayers = Obj->GetIntegerField(TEXT("max_players"));
-		}
-		ServersTime = FPlatformTime::Seconds();
-		SetStatus(Servers.Num() > 0 ? FString::Printf(TEXT("%d server(s) - type JoinServer <number>"), Servers.Num()) : TEXT("No servers running"));
+		RemoteServers = MoveTemp(Fetched);
+		RebuildServerList();
 	});
 	Request->ProcessRequest();
+}
+
+void UFPSBackendSubsystem::RebuildServerList()
+{
+	Servers = RemoteServers;
+	for (const FBackendServerEntry& Lan : LanServers)
+	{
+		if (!Servers.ContainsByPredicate([&](const FBackendServerEntry& S) { return S.Endpoint() == Lan.Endpoint(); }))
+		{
+			Servers.Add(Lan);
+		}
+	}
+	ServersTime = FPlatformTime::Seconds();
+	SetStatus(Servers.Num() > 0 ? FString::Printf(TEXT("%d server(s) - type JoinServer <number>"), Servers.Num()) : TEXT("No servers running"));
 }
 
 void UFPSBackendSubsystem::JoinServer(int32 Index)
@@ -402,4 +457,231 @@ TArray<FString> UFPSBackendSubsystem::GetStatusLines() const
 		}
 	}
 	return Lines;
+}
+
+// ---------------------------------------------------------------- LAN hosting
+
+FString UFPSBackendSubsystem::FindLanBackendExe() const
+{
+	TArray<FString> Candidates;
+	FString Configured;
+	if (GConfig->GetString(TEXT("FPSBackend"), TEXT("LanBackendExe"), Configured, GGameIni) && !Configured.IsEmpty())
+	{
+		Candidates.Add(FPaths::IsRelative(Configured) ? FPaths::Combine(FPaths::ProjectDir(), Configured) : Configured);
+	}
+	Candidates.Add(FPaths::Combine(FPaths::ProjectDir(), TEXT("Backend/target/release/fps-backend.exe")));
+	Candidates.Add(FPaths::Combine(FPaths::ProjectDir(), TEXT("Backend/fps-backend.exe")));
+	Candidates.Add(FPaths::Combine(FPaths::LaunchDir(), TEXT("fps-backend.exe")));
+	for (const FString& Candidate : Candidates)
+	{
+		const FString Full = FPaths::ConvertRelativePathToFull(Candidate);
+		if (FPaths::FileExists(Full))
+		{
+			return Full;
+		}
+	}
+	return FString();
+}
+
+void UFPSBackendSubsystem::PrepareLanHost(TFunction<void(bool bOk, const FString& Error)> OnReady)
+{
+	// A backend may already be running on this PC (an earlier session, or StartBackend.bat): use it.
+	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequestTo(LocalBackendUrl, TEXT("GET"), TEXT("/health"));
+	Request->SetTimeout(1.f);
+	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, OnReady](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)
+	{
+		if (bOk && Response.IsValid() && Response->GetResponseCode() == 200)
+		{
+			bLanHost = true;
+			SetStatus(TEXT("LAN server ready"));
+			OnReady(true, FString());
+			return;
+		}
+		const FString Exe = FindLanBackendExe();
+		if (Exe.IsEmpty())
+		{
+			SetStatus(TEXT("fps-backend.exe not found (build it with Backend/StartBackend.bat)"));
+			OnReady(false, TEXT("fps-backend.exe not found (build it with Backend/StartBackend.bat)"));
+			return;
+		}
+		SetStatus(TEXT("Starting LAN server..."));
+		UE_LOG(LogTemp, Warning, TEXT("[BACKEND] starting LAN backend %s"), *Exe);
+		LanBackendProcess = FPlatformProcess::CreateProc(*Exe, TEXT(""), true, true, true, nullptr, 0, *FPaths::GetPath(Exe), nullptr);
+		if (!LanBackendProcess.IsValid())
+		{
+			SetStatus(TEXT("Could not start fps-backend.exe"));
+			OnReady(false, TEXT("Could not start fps-backend.exe"));
+			return;
+		}
+		WaitForLocalBackend(30, OnReady);
+	});
+	Request->ProcessRequest();
+}
+
+void UFPSBackendSubsystem::WaitForLocalBackend(int32 AttemptsLeft, TFunction<void(bool, const FString&)> OnReady)
+{
+	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequestTo(LocalBackendUrl, TEXT("GET"), TEXT("/health"));
+	Request->SetTimeout(1.f);
+	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, AttemptsLeft, OnReady](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)
+	{
+		if (bOk && Response.IsValid() && Response->GetResponseCode() == 200)
+		{
+			bLanHost = true;
+			SetStatus(TEXT("LAN server ready"));
+			OnReady(true, FString());
+			return;
+		}
+		if (AttemptsLeft <= 0 || !FPlatformProcess::IsProcRunning(LanBackendProcess))
+		{
+			StopLanBackend();
+			SetStatus(TEXT("LAN server did not start (is port 8080 in use?)"));
+			OnReady(false, TEXT("LAN server did not start (is port 8080 in use?)"));
+			return;
+		}
+		UGameInstance* GI = GetGameInstance();
+		if (!GI)
+		{
+			return;
+		}
+		FTimerHandle Retry;
+		GI->GetTimerManager().SetTimer(Retry, FTimerDelegate::CreateWeakLambda(this, [this, AttemptsLeft, OnReady]()
+		{
+			WaitForLocalBackend(AttemptsLeft - 1, OnReady);
+		}), 0.2f, false);
+	});
+	Request->ProcessRequest();
+}
+
+void UFPSBackendSubsystem::StopLanBackend()
+{
+	if (LanBackendProcess.IsValid())
+	{
+		if (FPlatformProcess::IsProcRunning(LanBackendProcess))
+		{
+			FPlatformProcess::TerminateProc(LanBackendProcess, true);
+		}
+		FPlatformProcess::CloseProc(LanBackendProcess);
+	}
+	bLanHost = false;
+}
+
+// ---------------------------------------------------------------- LAN discovery
+
+void UFPSBackendSubsystem::DiscoverLan()
+{
+	ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	if (!SS)
+	{
+		return;
+	}
+	if (!DiscoverySocket)
+	{
+		DiscoverySocket = SS->CreateSocket(NAME_DGram, TEXT("FPSLanDiscovery"), FNetworkProtocolTypes::IPv4);
+		if (!DiscoverySocket)
+		{
+			return;
+		}
+		DiscoverySocket->SetBroadcast(true);
+		DiscoverySocket->SetNonBlocking(true);
+		const TSharedRef<FInternetAddr> Any = SS->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
+		Any->SetAnyAddress();
+		Any->SetPort(0);
+		DiscoverySocket->Bind(*Any);
+	}
+	LanServers.Reset();
+	DiscoveredBackends.Reset();
+
+	// Windows sends 255.255.255.255 out of one adapter only, so also hit each adapter's own subnet (assumed /24).
+	TSet<FString> Targets = { TEXT("255.255.255.255") };
+	TArray<TSharedPtr<FInternetAddr>> Adapters;
+	if (SS->GetLocalAdapterAddresses(Adapters))
+	{
+		for (const TSharedPtr<FInternetAddr>& Adapter : Adapters)
+		{
+			FString Ip = Adapter.IsValid() ? Adapter->ToString(false) : FString();
+			TArray<FString> Parts;
+			if (Ip.ParseIntoArray(Parts, TEXT(".")) == 4 && Parts[0] != TEXT("127") && !(Parts[0] == TEXT("169") && Parts[1] == TEXT("254")))
+			{
+				Targets.Add(FString::Printf(TEXT("%s.%s.%s.255"), *Parts[0], *Parts[1], *Parts[2]));
+			}
+		}
+	}
+	static const char Probe[] = "FPS_DISCOVER_V1";
+	for (const FString& Target : Targets)
+	{
+		bool bValid = false;
+		const TSharedRef<FInternetAddr> To = SS->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
+		To->SetIp(*Target, bValid);
+		To->SetPort(DiscoveryPort);
+		int32 Sent = 0;
+		if (bValid)
+		{
+			DiscoverySocket->SendTo(reinterpret_cast<const uint8*>(Probe), sizeof(Probe) - 1, Sent, *To);
+		}
+	}
+	DiscoveryEndTime = FPlatformTime::Seconds() + DiscoverySeconds;
+	if (!DiscoveryTicker.IsValid())
+	{
+		DiscoveryTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UFPSBackendSubsystem::TickDiscovery), 0.05f);
+	}
+}
+
+bool UFPSBackendSubsystem::TickDiscovery(float DeltaTime)
+{
+	ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	uint32 Pending = 0;
+	while (SS && DiscoverySocket && DiscoverySocket->HasPendingData(Pending))
+	{
+		uint8 Buffer[128];
+		int32 Read = 0;
+		const TSharedRef<FInternetAddr> From = SS->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
+		if (!DiscoverySocket->RecvFrom(Buffer, sizeof(Buffer), Read, *From) || Read <= 0)
+		{
+			break;
+		}
+		const FString Reply = FString(Read, UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Buffer)));
+		FString Port;
+		if (Reply.Split(TEXT("FPS_BACKEND_V1 "), nullptr, &Port) && Port.IsNumeric())
+		{
+			const FString Ip = From->ToString(false);
+			const FString Key = Ip + TEXT(":") + Port;
+			if (!DiscoveredBackends.Contains(Key))
+			{
+				DiscoveredBackends.Add(Key);
+				UE_LOG(LogTemp, Warning, TEXT("[BACKEND] found LAN backend %s"), *Key);
+				FetchLanServers(Ip, FCString::Atoi(*Port));
+			}
+		}
+	}
+	if (FPlatformTime::Seconds() >= DiscoveryEndTime)
+	{
+		DiscoveryTicker.Reset();
+		return false; // stop ticking until the next refresh
+	}
+	return true;
+}
+
+void UFPSBackendSubsystem::FetchLanServers(const FString& Ip, int32 Port)
+{
+	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = MakeRequestTo(FString::Printf(TEXT("http://%s:%d"), *Ip, Port), TEXT("GET"), TEXT("/servers"));
+	Request->SetTimeout(2.f);
+	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, Ip](FHttpRequestPtr, FHttpResponsePtr Response, bool bOk)
+	{
+		TArray<FBackendServerEntry> Found;
+		if (bOk && ParseServerList(Response, Found, Ip))
+		{
+			for (FBackendServerEntry& Entry : Found)
+			{
+				// The same backend answers once per network adapter of its PC: keep each server once.
+				if (!LanServers.ContainsByPredicate([&](const FBackendServerEntry& S)
+					{ return S.Endpoint() == Entry.Endpoint() || (!S.Id.IsEmpty() && S.Id == Entry.Id); }))
+				{
+					UE_LOG(LogTemp, Warning, TEXT("[BACKEND] LAN server \"%s\" at %s (%d/%d)"), *Entry.Name, *Entry.Endpoint(), Entry.Players, Entry.MaxPlayers);
+					LanServers.Add(MoveTemp(Entry));
+				}
+			}
+			RebuildServerList();
+		}
+	});
+	Request->ProcessRequest();
 }

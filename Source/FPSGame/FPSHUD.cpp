@@ -1,4 +1,6 @@
 #include "FPSHUD.h"
+#include "FPSWeaponHUDWidget.h"
+#include "Blueprint/UserWidget.h"
 #include "FPSCharacter.h"
 #include "FPSWeapon.h"
 #include "Engine/Canvas.h"
@@ -7,10 +9,82 @@
 #include "EngineUtils.h"
 #include "FPSBackendSubsystem.h"
 #include "Engine/GameInstance.h"
+#include "Engine/Texture2D.h"
+
+UTexture2D* AFPSHUD::GetScopeMask()
+{
+	if (ScopeMask)
+	{
+		return ScopeMask;
+	}
+	// Alpha mask: 0 in the middle of the lens, easing to dark towards the rim, 1 outside the circle.
+	const int32 N = 1024;
+	UTexture2D* Tex = UTexture2D::CreateTransient(N, N, PF_B8G8R8A8);
+	if (!Tex)
+	{
+		return nullptr;
+	}
+	Tex->Filter = TF_Bilinear;
+	Tex->AddressX = TA_Clamp;
+	Tex->AddressY = TA_Clamp;
+	Tex->SRGB = false;
+	Tex->NeverStream = true;
+
+	FTexture2DMipMap& Mip = Tex->GetPlatformData()->Mips[0];
+	FColor* Pixels = static_cast<FColor*>(Mip.BulkData.Lock(LOCK_READ_WRITE));
+	const float Half = N * 0.5f;
+	const float EdgePx = 1.5f; // anti-aliased circle edge, in texels
+	for (int32 Y = 0; Y < N; ++Y)
+	{
+		for (int32 X = 0; X < N; ++X)
+		{
+			const float Dx = (X + 0.5f - Half) / Half;
+			const float Dy = (Y + 0.5f - Half) / Half;
+			const float D = FMath::Sqrt(Dx * Dx + Dy * Dy); // 0 centre, 1 rim
+			// Rim shading: a thin band over the outer 6% of the radius, rising smoothly to ~85% dark.
+			const float T = FMath::Clamp((D - 0.94f) / 0.06f, 0.f, 1.f);
+			float Alpha = 0.85f * T * T * (3.f - 2.f * T);
+			// Hard black outside the circle with a soft 1-2 texel edge.
+			const float Outside = FMath::Clamp((D - 1.f) * Half / EdgePx + 0.5f, 0.f, 1.f);
+			Alpha = FMath::Lerp(Alpha, 1.f, Outside);
+			Pixels[Y * N + X] = FColor(0, 0, 0, (uint8)FMath::RoundToInt(Alpha * 255.f));
+		}
+	}
+	Mip.BulkData.Unlock();
+	Tex->UpdateResource();
+	ScopeMask = Tex;
+	return ScopeMask;
+}
+
+void AFPSHUD::BeginPlay()
+{
+	Super::BeginPlay();
+	APlayerController* PC = GetOwningPlayerController();
+	if (PC && PC->IsLocalController())
+	{
+		TSubclassOf<UFPSWeaponHUDWidget> Class = WeaponWidgetClass ? WeaponWidgetClass : TSubclassOf<UFPSWeaponHUDWidget>(UFPSWeaponHUDWidget::StaticClass());
+		WeaponWidget = CreateWidget<UFPSWeaponHUDWidget>(PC, Class);
+		if (WeaponWidget)
+		{
+			WeaponWidget->AddToViewport();
+			WeaponWidget->SetVisibility(ESlateVisibility::Collapsed);
+		}
+	}
+}
 
 void AFPSHUD::DrawHUD()
 {
 	Super::DrawHUD();
+	if (WeaponWidget)
+	{
+		// Same rule as the Canvas HUD: only while controlling a character (hidden in the main menu).
+		const bool bShow = Cast<AFPSCharacter>(GetOwningPawn()) != nullptr;
+		const ESlateVisibility Wanted = bShow ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed;
+		if (WeaponWidget->GetVisibility() != Wanted)
+		{
+			WeaponWidget->SetVisibility(Wanted);
+		}
+	}
 
 	if (!Canvas)
 	{
@@ -26,50 +100,34 @@ void AFPSHUD::DrawHUD()
 	const FVector2D Center(Canvas->ClipX * 0.5f, Canvas->ClipY * 0.5f);
 	if (FPSCharacter->IsScoped())
 	{
-		// Scope: black frame around a round-ish lens plus thin full-length crosshair lines.
-		const float R = Canvas->ClipY * 0.48f;
+		// Sniper scope: large round lens slightly taller than the screen (clipped top and bottom),
+		// solid black outside, a smooth dark falloff at the rim (one gradient texture, no banding),
+		// and hairline crosshairs spanning the whole lens with no gap or centre dot.
+		const float R = Canvas->ClipY * 0.56f;
 		const FLinearColor Black(0.f, 0.f, 0.f, 1.f);
-		DrawRect(Black, 0.f, 0.f, Center.X - R, Canvas->ClipY);
-		DrawRect(Black, Center.X + R, 0.f, Canvas->ClipX - (Center.X + R), Canvas->ClipY);
-		const int32 Steps = 64;
-		for (int32 i = 0; i < Steps; ++i)
+		const float Top = FMath::Max(Center.Y - R, 0.f);
+		const float Bottom = FMath::Min(Center.Y + R, Canvas->ClipY);
+
+		// Solid black left and right of the lens square; the texture covers the square itself.
+		DrawRect(Black, 0.f, 0.f, Center.X - R + 1.f, Canvas->ClipY);
+		DrawRect(Black, Center.X + R - 1.f, 0.f, Canvas->ClipX - (Center.X + R) + 1.f, Canvas->ClipY);
+		if (UTexture2D* Mask = GetScopeMask())
 		{
-			// Fill the corners outside the circle row by row.
-			const float Y0 = Center.Y - R + (2.f * R) * i / Steps;
-			const float Y1 = Center.Y - R + (2.f * R) * (i + 1) / Steps;
-			const float Dy = FMath::Max(FMath::Abs(Y0 - Center.Y), FMath::Abs(Y1 - Center.Y));
-			const float HalfW = FMath::Sqrt(FMath::Max(R * R - Dy * Dy, 0.f));
-			DrawRect(Black, Center.X - R, Y0, R - HalfW, Y1 - Y0 + 1.f);
-			DrawRect(Black, Center.X + HalfW, Y0, R - HalfW, Y1 - Y0 + 1.f);
+			DrawTexture(Mask, Center.X - R, Center.Y - R, 2.f * R, 2.f * R, 0.f, 0.f, 1.f, 1.f, FLinearColor::White, BLEND_Translucent);
 		}
-		DrawRect(Black, 0.f, 0.f, Canvas->ClipX, Center.Y - R);
-		DrawRect(Black, 0.f, Center.Y + R, Canvas->ClipX, Canvas->ClipY - (Center.Y + R));
-		// Soft dark edge inside the lens.
-		for (int32 Ring = 0; Ring < 6; ++Ring)
-		{
-			const float Inner = R * (0.80f + 0.035f * Ring);
-			const FLinearColor Shade(0.f, 0.f, 0.f, 0.12f);
-			for (int32 i = 0; i < Steps; ++i)
-			{
-				const float Y0 = Center.Y - R + (2.f * R) * i / Steps;
-				const float Y1 = Center.Y - R + (2.f * R) * (i + 1) / Steps;
-				const float Dy = FMath::Max(FMath::Abs(Y0 - Center.Y), FMath::Abs(Y1 - Center.Y));
-				const float Outer = FMath::Sqrt(FMath::Max(R * R - Dy * Dy, 0.f));
-				const float In = FMath::Sqrt(FMath::Max(Inner * Inner - Dy * Dy, 0.f));
-				if (Outer > In)
-				{
-					DrawRect(Shade, Center.X - Outer, Y0, Outer - In, Y1 - Y0);
-					DrawRect(Shade, Center.X + In, Y0, Outer - In, Y1 - Y0);
-				}
-			}
-		}
-		// Thin crosshair with a small gap and a centre dot.
-		const float Gap = 6.f;
-		DrawLine(Center.X - R, Center.Y, Center.X - Gap, Center.Y, Black, 1.5f);
-		DrawLine(Center.X + Gap, Center.Y, Center.X + R, Center.Y, Black, 1.5f);
-		DrawLine(Center.X, Center.Y - R, Center.X, Center.Y - Gap, Black, 1.5f);
-		DrawLine(Center.X, Center.Y + Gap, Center.X, Center.Y + R, Black, 1.5f);
-		DrawRect(Black, Center.X - 1.f, Center.Y - 1.f, 2.f, 2.f);
+
+		// Crosshair across the full lens: 1 px hairline in the middle, thicker towards the rim.
+		const float Inner = R * 0.3f;   // half-length of the thin centre part
+		const float Thin = 1.f;
+		const float Thick = 3.f;
+		// Thin centre.
+		DrawRect(Black, Center.X - Inner, Center.Y - Thin * 0.5f, 2.f * Inner, Thin);
+		DrawRect(Black, Center.X - Thin * 0.5f, Center.Y - Inner, Thin, 2.f * Inner);
+		// Thick outer arms.
+		DrawRect(Black, Center.X - R, Center.Y - Thick * 0.5f, R - Inner, Thick);
+		DrawRect(Black, Center.X + Inner, Center.Y - Thick * 0.5f, R - Inner, Thick);
+		DrawRect(Black, Center.X - Thick * 0.5f, Top, Thick, (Center.Y - Inner) - Top);
+		DrawRect(Black, Center.X - Thick * 0.5f, Center.Y + Inner, Thick, Bottom - (Center.Y + Inner));
 	}
 	else
 	{
@@ -86,8 +144,12 @@ void AFPSHUD::DrawHUD()
 	const float Length = 7.f;
 	const FLinearColor CrosshairColor(0.2f, 1.f, 0.2f);
 	const FLinearColor OutlineColor(0.f, 0.f, 0.f, 0.8f);
+	// CS2 style: no crosshair on a sniper unless scoped.
+	const AFPSWeapon* HeldWeapon = FPSCharacter->GetCurrentWeapon();
+	const bool bHideCrosshair = HeldWeapon && HeldWeapon->IsBoltAction();
 	auto DrawArm = [&](const FVector2D& Dir)
 	{
+		if (bHideCrosshair) { return; }
 		const FVector2D Start = Center + Dir * Gap;
 		const FVector2D End = Center + Dir * (Gap + Length);
 		DrawLine(Start.X - Dir.X, Start.Y - Dir.Y, End.X + Dir.X, End.Y + Dir.Y, OutlineColor, 4.f);
@@ -99,13 +161,47 @@ void AFPSHUD::DrawHUD()
 	DrawArm(FVector2D(0.f, -1.f));
 	}
 
-	if (FPSCharacter->GetHitMarkerAge() < 0.25f)
+	// Red half-circle arcs around the crosshair pointing to where recent damage came from.
 	{
-		// Hitmarker: white X, red for a headshot.
-		const FLinearColor MarkerColor = FPSCharacter->WasHitMarkerHeadshot() ? FLinearColor(1.f, 0.15f, 0.1f) : FLinearColor::White;
-		for (const FVector2D& Dir : { FVector2D(1.f, 1.f), FVector2D(1.f, -1.f), FVector2D(-1.f, 1.f), FVector2D(-1.f, -1.f) })
+		const float Now = GetWorld()->GetTimeSeconds();
+		const FRotator ViewRot = FPSCharacter->GetControlRotation();
+		const float Radius = FMath::Min(Canvas->ClipX, Canvas->ClipY) * 0.16f;
+		for (const AFPSCharacter::FDamageIndicator& D : FPSCharacter->GetDamageIndicators())
 		{
-			DrawLine(Center.X + Dir.X * 6.f, Center.Y + Dir.Y * 6.f, Center.X + Dir.X * 14.f, Center.Y + Dir.Y * 14.f, MarkerColor, 2.f);
+			const float Age = Now - D.Time;
+			if (Age < 0.f || Age > AFPSCharacter::DamageIndicatorDuration)
+			{
+				continue;
+			}
+			// Angle of the source relative to where we look, flattened to the ground plane.
+			const FVector ToSource = (D.Source - FPSCharacter->GetActorLocation()).GetSafeNormal2D();
+			if (ToSource.IsNearlyZero())
+			{
+				continue;
+			}
+			const float SourceYaw = FMath::RadiansToDegrees(FMath::Atan2(ToSource.Y, ToSource.X));
+			const float RelYaw = FMath::DegreesToRadians(FRotator::NormalizeAxis(SourceYaw - ViewRot.Yaw));
+			// Screen: up = in front, right = to the right (positive yaw).
+			const float Alpha = 0.85f * FMath::Clamp(1.f - Age / AFPSCharacter::DamageIndicatorDuration, 0.f, 1.f);
+			const FLinearColor Red(1.f, 0.05f, 0.05f, Alpha);
+			const FLinearColor Shadow(0.f, 0.f, 0.f, Alpha * 0.5f);
+			const float HalfArc = FMath::DegreesToRadians(45.f);
+			const int32 Segments = 16;
+			for (int32 Pass = 0; Pass < 2; ++Pass)
+			{
+				for (int32 i = 0; i < Segments; ++i)
+				{
+					// Thicker in the middle, tapering at both ends of the arc.
+					const float T0 = float(i) / Segments, T1 = float(i + 1) / Segments;
+					const float A0 = RelYaw - HalfArc + 2.f * HalfArc * T0;
+					const float A1 = RelYaw - HalfArc + 2.f * HalfArc * T1;
+					const float Taper = FMath::Sin(PI * (T0 + T1) * 0.5f);
+					const float Thick = (Pass == 0 ? 2.f : 0.f) + 2.f + 6.f * Taper;
+					const FVector2D P0 = Center + FVector2D(FMath::Sin(A0), -FMath::Cos(A0)) * Radius;
+					const FVector2D P1 = Center + FVector2D(FMath::Sin(A1), -FMath::Cos(A1)) * Radius;
+					DrawLine(P0.X, P0.Y, P1.X, P1.Y, Pass == 0 ? Shadow : Red, Thick);
+				}
+			}
 		}
 	}
 
@@ -173,18 +269,5 @@ void AFPSHUD::DrawHUD()
 		}
 	}
 
-	FString HealthText = FString::Printf(TEXT("Health: %.0f / %.0f"), FPSCharacter->GetCurrentHealth(), FPSCharacter->GetMaxHealth());
-	DrawText(HealthText, FLinearColor::Green, 40.f, Canvas->ClipY - 80.f, nullptr, 1.5f);
-
-	if (AFPSWeapon* Weapon = FPSCharacter->GetCurrentWeapon())
-	{
-		FString AmmoText = Weapon->IsReloading()
-			? TEXT("Reloading...")
-			: FString::Printf(TEXT("Ammo: %d / %d"), Weapon->GetCurrentAmmo(), Weapon->UsesReserveAmmo() ? Weapon->GetReserveAmmo() : Weapon->GetMaxAmmo());
-		if (!Weapon->IsMelee())
-		{
-			DrawText(AmmoText, FLinearColor::Yellow, 40.f, Canvas->ClipY - 50.f, nullptr, 1.5f);
-		}
-		DrawText(Weapon->GetWeaponName().ToString(), FLinearColor::White, 40.f, Canvas->ClipY - 110.f, nullptr, 1.5f);
-	}
+	// Weapon name, health, ammo and the grenade arc are drawn by UFPSWeaponHUDWidget (UMG).
 }

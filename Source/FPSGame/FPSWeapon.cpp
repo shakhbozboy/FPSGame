@@ -90,6 +90,11 @@ void AFPSWeapon::BeginPlay()
 		SetActorTickEnabled(true);
 		bWeaponDebug = FParse::Param(FCommandLine::Get(), TEXT("SniperDebug"));
 	}
+	if (bMelee)
+	{
+		SetActorTickEnabled(true);
+		ApplyKnifeSkin();
+	}
 	if (bThrowable)
 	{
 		SetActorTickEnabled(true);
@@ -257,8 +262,8 @@ float AFPSWeapon::GetCurrentSpread() const
 {
 	const float Target = GetTargetSpread();
 	const AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner());
-	// The sniper keeps its own scoped rule (perfect as soon as you stand still), so quick-scopes work.
-	if (!OwnerCharacter || (bBoltAction && OwnerCharacter->IsScoped() && !OwnerCharacter->GetCharacterMovement()->IsFalling()))
+	// The sniper keeps its own rule (perfect as soon as you stand still, scoped or not), so quick/no-scopes work.
+	if (!OwnerCharacter || (bBoltAction && !OwnerCharacter->GetCharacterMovement()->IsFalling()))
 	{
 		return Target;
 	}
@@ -291,7 +296,8 @@ float AFPSWeapon::GetTargetSpread() const
 	{
 		return AirSpread;
 	}
-	if (bScoped && bBoltAction)
+	// Sniper: scoped or not, a shot goes exactly where the scope would put it (CS2 AWP style no-scope).
+	if (bBoltAction)
 	{
 		// Scoped: perfect when still, grows fast with speed, and settles shortly after stopping.
 		const float Alpha = FMath::Clamp(OwnerCharacter->GetVelocity().Size2D() / FMath::Max(OwnerCharacter->GetRunSpeed(), 1.f), 0.f, 1.f);
@@ -304,15 +310,15 @@ float AFPSWeapon::GetTargetSpread() const
 	const float MoveScale = (OwnerCharacter->IsWalking() ? WalkingSpreadScale : 1.f) * (Movement->IsCrouching() ? CrouchMoveScale : 1.f);
 	const float BaseSpread = bScoped ? ScopedSpread : (Movement->IsCrouching() ? CrouchSpread : StandingSpread);
 
-	return FMath::Min(BaseSpread + SpeedAlpha * SpeedAlpha * MaxMovingSpread * MoveScale + GetDecayedSprayProgress() * SpreadPerSprayShot, MaxSpread);
+	const float SprayExtra = FMath::Min(GetDecayedSprayProgress() * SpreadPerSprayShot, MaxSprayExtraSpread);
+	return FMath::Min(BaseSpread + SpeedAlpha * SpeedAlpha * MaxMovingSpread * MoveScale + SprayExtra, MaxSpread);
 }
 
 void AFPSWeapon::Fire()
 {
 	if (bMelee)
 	{
-		MeleeSwing();
-		return;
+		return; // Knife attacks are driven by SetKnifeButton.
 	}
 	if (CurrentAmmo <= 0)
 	{
@@ -366,7 +372,17 @@ void AFPSWeapon::Fire()
 	TArray<FVector> Impacts;
 	for (int32 Pellet = 0; Pellet < PelletsPerShot; ++Pellet)
 	{
-		const FVector ShotDirection = FMath::VRandCone(AimRotation.Vector(), ConeRadians);
+		// CS-style inaccuracy: uniform random angle around the aim, random radius (not area-uniform),
+		// so most bullets land near the centre and only a few reach the edge of the cone.
+		FVector ShotDirection = AimRotation.Vector();
+		if (ConeRadians > 0.f)
+		{
+			const float Radius = ConeRadians * FMath::FRand();
+			const float Around = FMath::FRandRange(0.f, 2.f * PI);
+			const FRotationMatrix AimMatrix(AimRotation);
+			const FVector Offset = AimMatrix.GetUnitAxis(EAxis::Y) * FMath::Cos(Around) + AimMatrix.GetUnitAxis(EAxis::Z) * FMath::Sin(Around);
+			ShotDirection = (ShotDirection * FMath::Cos(Radius) + Offset * FMath::Sin(Radius)).GetSafeNormal();
+		}
 		Directions.Add(ShotDirection);
 		Impacts.Add(FireTrace(EyeLocation, ShotDirection, OwnerController, Pellet == 0, bServer));
 	}
@@ -506,14 +522,9 @@ FVector AFPSWeapon::FireTrace(const FVector& EyeLocation, const FVector& ShotDir
 
 void AFPSWeapon::SetEquipped(bool bEquipped)
 {
-	if (!bEquipped && bThrowable)
+	if (!bEquipped && bThrowable && !IsHidden())
 	{
-		const bool bPinOut = GrenadeState == EGrenadeState::PinPull || GrenadeState == EGrenadeState::Hold;
-		if (bPinOut && !bKeepGrenadeOnCancel && !IsHidden())
-		{
-			ReleaseGrenade(true);
-		}
-		bPrimaryHeld = bSecondaryHeld = false;
+		CancelGrenadeOnSwitch();
 	}
 	StopFire();
 	if (!bEquipped)
@@ -522,7 +533,6 @@ void AFPSWeapon::SetEquipped(bool bEquipped)
 		GetWorldTimerManager().ClearTimer(TimerHandle_Reload);
 		bIsReloading = false;
 		HideShotFX();
-		SwingStartTime = -100.f;
 	}
 	if (bBoltAction)
 	{
@@ -542,10 +552,12 @@ void AFPSWeapon::SetEquipped(bool bEquipped)
 	OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
 	if (bEquipped && bThrowable)
 	{
-		CurrentAmmo = MaxAmmo;
-		OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
-		SetModelHidden(false);
-		SetGrenadeState(EGrenadeState::Equip);
+		OnGrenadeEquipped();
+	}
+	if (bMelee)
+	{
+		if (bEquipped) { OnKnifeEquipped(); }
+		else { CancelKnife(); }
 	}
 }
 
@@ -556,91 +568,9 @@ void AFPSWeapon::HideShotFX()
 	TracerMesh->SetHiddenInGame(true);
 }
 
-void AFPSWeapon::MeleeSwing()
-{
-	AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner());
-	AController* OwnerController = OwnerCharacter ? OwnerCharacter->GetController() : nullptr;
-	if (!OwnerController)
-	{
-		return;
-	}
-
-	FVector EyeLocation;
-	FRotator ViewRotation;
-	OwnerController->GetPlayerViewPoint(EyeLocation, ViewRotation);
-	const FVector Direction = ViewRotation.Vector();
-	if (OwnerCharacter->HasAuthority())
-	{
-		MeleeHit(EyeLocation, Direction, OwnerController);
-	}
-	else
-	{
-		OwnerCharacter->ServerMelee(OwnerCharacter->GetWeaponSlot(this), EyeLocation, Direction);
-	}
-
-	if (FireSound)
-	{
-		UGameplayStatics::PlaySound2D(this, FireSound, 1.f, FireSoundPitch * FMath::FRandRange(0.95f, 1.05f));
-	}
-	OwnerCharacter->AddViewPunch(FRotator(0.6f, FMath::FRandRange(-0.4f, 0.4f), 0.f));
-	LastFireTime = GetWorld()->TimeSeconds;
-
-	SwingStartTime = GetWorld()->TimeSeconds;
-}
-
-float AFPSWeapon::GetSwingAmount() const
-{
-	if (!bMelee || !GetWorld())
-	{
-		return 0.f;
-	}
-	const float Alpha = (GetWorld()->TimeSeconds - SwingStartTime) / FMath::Max(SwingDuration, 0.05f);
-	return (Alpha >= 0.f && Alpha <= 1.f) ? FMath::Sin(Alpha * PI) : 0.f;
-}
-
 void AFPSWeapon::SetModelHidden(bool bHideModel)
 {
 	DisplayMesh->SetVisibility(!bHideModel, true);
-}
-
-void AFPSWeapon::SetGrenadeButton(bool bPrimary, bool bPressed)
-{
-	(bPrimary ? bPrimaryHeld : bSecondaryHeld) = bPressed;
-}
-
-float AFPSWeapon::GetGrenadeStateDuration() const
-{
-	switch (GrenadeState)
-	{
-	case EGrenadeState::Equip: return EquipTime;
-	case EGrenadeState::PinPull: return PinPullTime;
-	case EGrenadeState::Throw: return ThrowTime;
-	case EGrenadeState::PostThrow: return PostThrowTime;
-	default: return 0.12f;
-	}
-}
-
-float AFPSWeapon::GetGrenadeStateAlpha() const
-{
-	return FMath::Clamp(GrenadeStateTime / FMath::Max(GetGrenadeStateDuration(), 0.01f), 0.f, 1.f);
-}
-
-void AFPSWeapon::SetGrenadeState(EGrenadeState NewState)
-{
-	GrenadeState = NewState;
-	GrenadeStateTime = 0.f;
-	UE_LOG(LogTemp, Warning, TEXT("[GRENADE] state %s time=%.3f frame=%llu power=%.2f"),
-		*UEnum::GetValueAsString(NewState), GetWorld()->TimeSeconds, (uint64)GFrameCounter, CurrentPower);
-
-	USoundBase* Sound = NewState == EGrenadeState::PinPull ? PinPullSound.Get() : NewState == EGrenadeState::Throw ? SpoonSound.Get() : nullptr;
-	if (Sound)
-	{
-		UGameplayStatics::PlaySound2D(this, Sound);
-	}
-	if (NewState == EGrenadeState::Throw)
-	{
-		bGrenadeReleased = false;
-	}
 }
 
 void AFPSWeapon::Tick(float DeltaSeconds)
@@ -650,158 +580,17 @@ void AFPSWeapon::Tick(float DeltaSeconds)
 	{
 		TickBolt();
 	}
-	if (!bThrowable || IsHidden())
+	if (IsHidden())
 	{
 		return;
 	}
-
-	const bool bAnyHeld = bPrimaryHeld || bSecondaryHeld;
-	if (bGrenadeDebug)
+	if (bMelee)
 	{
-		DrawGrenadeDebug();
+		TickKnife(DeltaSeconds);
 	}
-	if (DebugFreezeState == (int32)GrenadeState)
+	if (bThrowable)
 	{
-		// Debug: hold mid-state so the pose can be inspected.
-		GrenadeStateTime = FMath::Min(GrenadeStateTime + DeltaSeconds, GetGrenadeStateDuration() * 0.4f);
-		return;
-	}
-
-	GrenadeStateTime += DeltaSeconds;
-	if ((GrenadeState == EGrenadeState::PinPull || GrenadeState == EGrenadeState::Hold) && bAnyHeld)
-	{
-		const float Target = bPrimaryHeld && bSecondaryHeld ? MediumPower : bPrimaryHeld ? 1.f : LobPower;
-		CurrentPower = FMath::FInterpTo(CurrentPower, Target, DeltaSeconds, 12.f);
-	}
-
-	switch (GrenadeState)
-	{
-	case EGrenadeState::Equip:
-		if (GrenadeStateTime >= EquipTime) { SetGrenadeState(EGrenadeState::Idle); }
-		break;
-	case EGrenadeState::Idle:
-		if (bAnyHeld)
-		{
-			// Start from the right variant rather than sliding across from the last throw.
-			CurrentPower = bPrimaryHeld && bSecondaryHeld ? MediumPower : bPrimaryHeld ? 1.f : LobPower;
-			SetGrenadeState(EGrenadeState::PinPull);
-		}
-		break;
-	case EGrenadeState::PinPull:
-		if (GrenadeStateTime >= PinPullTime) { SetGrenadeState(EGrenadeState::Hold); }
-		break;
-	case EGrenadeState::Hold:
-		if (!bAnyHeld) { SetGrenadeState(EGrenadeState::Throw); }
-		break;
-	case EGrenadeState::Throw:
-		if (!bGrenadeReleased && GrenadeStateTime >= ThrowTime * ReleaseFraction)
-		{
-			bGrenadeReleased = true;
-			ReleaseGrenade(false);
-		}
-		if (GrenadeStateTime >= ThrowTime) { SetGrenadeState(EGrenadeState::PostThrow); }
-		break;
-	case EGrenadeState::PostThrow:
-		if (GrenadeStateTime >= PostThrowTime)
-		{
-			CurrentAmmo = MaxAmmo;
-			OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
-			if (AFPSCharacter* OwnerCharacter = bAutoSwitchAfterThrow ? Cast<AFPSCharacter>(GetOwner()) : nullptr)
-			{
-				OwnerCharacter->SwitchToLastWeapon();
-				return;
-			}
-			SetModelHidden(false);
-			SetGrenadeState(EGrenadeState::Equip);
-		}
-		break;
-	}
-}
-
-void AFPSWeapon::ComputeThrow(FVector& OutLocation, FVector& OutVelocity) const
-{
-	const AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner());
-	AController* OwnerController = OwnerCharacter ? OwnerCharacter->GetController() : nullptr;
-	if (!OwnerController)
-	{
-		OutLocation = GetActorLocation();
-		OutVelocity = FVector::ZeroVector;
-		return;
-	}
-
-	FVector EyeLocation;
-	FRotator ViewRotation;
-	OwnerController->GetPlayerViewPoint(EyeLocation, ViewRotation);
-	FRotator ThrowRotation = ViewRotation;
-	ThrowRotation.Pitch = FMath::Min(FRotator::NormalizeAxis(ThrowRotation.Pitch) + ThrowPitchOffset, 89.f);
-
-	// Never start the grenade on the far side of a wall you are standing against.
-	OutLocation = EyeLocation + ViewRotation.Vector() * 40.f - FVector(0.f, 0.f, 8.f);
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(GrenadeSpawn), false, this);
-	Params.AddIgnoredActor(OwnerCharacter);
-	FHitResult Hit;
-	if (GetWorld()->LineTraceSingleByChannel(Hit, EyeLocation, OutLocation, ECC_Visibility, Params))
-	{
-		OutLocation = Hit.ImpactPoint + Hit.ImpactNormal * 8.f;
-	}
-
-	const float Speed = FMath::Max(FMath::Lerp(MinThrowSpeed, MaxThrowSpeed, CurrentPower), LobFloorSpeed);
-	OutVelocity = ThrowRotation.Vector() * Speed + OwnerCharacter->GetVelocity() * PlayerVelocityScale;
-}
-
-void AFPSWeapon::ReleaseGrenade(bool bDropAtFeet)
-{
-	AFPSCharacter* OwnerCharacter = Cast<AFPSCharacter>(GetOwner());
-	AController* OwnerController = OwnerCharacter ? OwnerCharacter->GetController() : nullptr;
-	if (!OwnerController)
-	{
-		return;
-	}
-
-	FVector SpawnLocation, ThrowVelocity;
-	ComputeThrow(SpawnLocation, ThrowVelocity);
-	if (bDropAtFeet)
-	{
-		SpawnLocation = OwnerCharacter->GetActorLocation();
-		ThrowVelocity = FVector::ZeroVector;
-	}
-	UE_LOG(LogTemp, Warning, TEXT("[GRENADE] spawn time=%.3f frame=%llu stateTime=%.3f power=%.2f speed=%.0f playerVel=%.0f drop=%d server=%d at %s"),
-		GetWorld()->TimeSeconds, (uint64)GFrameCounter, GrenadeStateTime, CurrentPower, ThrowVelocity.Size(), OwnerCharacter->GetVelocity().Size(),
-		bDropAtFeet ? 1 : 0, OwnerCharacter->HasAuthority() ? 1 : 0, *SpawnLocation.ToString());
-	if (OwnerCharacter->HasAuthority())
-	{
-		SpawnGrenade(SpawnLocation, ThrowVelocity, OwnerController);
-	}
-	else
-	{
-		OwnerCharacter->ServerThrowGrenade(OwnerCharacter->GetWeaponSlot(this), SpawnLocation, ThrowVelocity);
-	}
-	if (bDropAtFeet)
-	{
-		return;
-	}
-
-	if (ThrowSound)
-	{
-		UGameplayStatics::PlaySound2D(this, ThrowSound);
-	}
-	OwnerCharacter->AddViewPunch(FRotator(-0.7f, 0.25f, 0.f));
-	LastFireTime = GetWorld()->TimeSeconds;
-	CurrentAmmo--;
-	OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
-	SetModelHidden(true);
-}
-
-void AFPSWeapon::SpawnGrenade(const FVector& Location, const FVector& Velocity, AController* InstigatorController)
-{
-	FActorSpawnParameters Params;
-	Params.Owner = GetOwner();
-	Params.Instigator = Cast<APawn>(GetOwner());
-	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	if (AFPSGrenade* Grenade = GetWorld()->SpawnActor<AFPSGrenade>(AFPSGrenade::StaticClass(), Location, Velocity.Rotation(), Params))
-	{
-		Grenade->Launch(GrenadeMesh, Velocity, FuseTime, Damage, ExplosionRadius, InstigatorController, ExplosionSound, MuzzleFlashMaterial,
-			GrenadeGravityScale, GrenadeBounciness, GrenadeFriction);
+		TickGrenade(DeltaSeconds);
 	}
 }
 
@@ -813,22 +602,6 @@ TArray<FVector> AFPSWeapon::ServerFire(const FVector& EyeLocation, const TArray<
 		Impacts.Add(FireTrace(EyeLocation, Direction.GetSafeNormal(), InstigatorController, false, true));
 	}
 	return Impacts;
-}
-
-void AFPSWeapon::MeleeHit(const FVector& EyeLocation, const FVector& Direction, AController* InstigatorController)
-{
-	const FVector End = EyeLocation + Direction.GetSafeNormal() * MeleeRange;
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(KnifeSwing), false, this);
-	Params.AddIgnoredActor(GetOwner());
-	FHitResult Hit;
-	if (GetWorld()->SweepSingleByChannel(Hit, EyeLocation, End, FQuat::Identity, ECC_Visibility, FCollisionShape::MakeSphere(MeleeRadius), Params))
-	{
-		if (AActor* HitActor = Hit.GetActor())
-		{
-			FPointDamageEvent DamageEvent(Damage, Hit, Direction, nullptr);
-			HitActor->TakeDamage(Damage, DamageEvent, InstigatorController, this);
-		}
-	}
 }
 
 void AFPSWeapon::PlayRemoteShotFX(const FVector& FromLocation, const FVector& MuzzleLocation, const TArray<FVector>& Impacts, bool bBulletHoles)
@@ -859,27 +632,6 @@ void AFPSWeapon::PlayRemoteShotFX(const FVector& FromLocation, const FVector& Mu
 		{
 			SpawnBulletDecal(Hit, Hit.ImpactNormal);
 		}
-	}
-}
-
-void AFPSWeapon::DrawGrenadeDebug() const
-{
-	if (GEngine)
-	{
-		GEngine->AddOnScreenDebugMessage(9101, 0.f, FColor::Cyan, FString::Printf(TEXT("Grenade %s  t=%.2f  power=%.2f"),
-			*UEnum::GetValueAsString(GrenadeState), GrenadeStateTime, CurrentPower));
-	}
-
-	FVector Start, ThrowVelocity;
-	ComputeThrow(Start, ThrowVelocity);
-	FPredictProjectilePathParams PathParams(4.f, Start, ThrowVelocity, FuseTime, ECC_Visibility, GetOwner());
-	PathParams.OverrideGravityZ = GetWorld()->GetGravityZ() * GrenadeGravityScale;
-	PathParams.SimFrequency = 30.f;
-	FPredictProjectilePathResult PathResult;
-	UGameplayStatics::PredictProjectilePath(this, PathParams, PathResult);
-	for (int32 i = 1; i < PathResult.PathData.Num(); ++i)
-	{
-		DrawDebugLine(GetWorld(), PathResult.PathData[i - 1].Location, PathResult.PathData[i].Location, FColor::Yellow, false, 0.f, 0, 1.5f);
 	}
 }
 

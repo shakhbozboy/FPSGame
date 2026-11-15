@@ -29,3 +29,7 @@ Backend/target/
 Downloads/
 Content/Fab/CS2___CS_GO_Printstream_Collection/
 *.7z
+
+# Local tooling / crash dumps
+.claude/
+*.stackdump

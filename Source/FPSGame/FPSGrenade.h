@@ -61,7 +61,8 @@ private:
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<UProjectileMovementComponent> Movement;
 
-	UPROPERTY()
+	// Replicated so clients of a dedicated server can play it (Launch only runs on the server).
+	UPROPERTY(Replicated)
 	TObjectPtr<USoundBase> ExplosionSound;
 
 	TWeakObjectPtr<AController> InstigatorController;

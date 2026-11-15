@@ -2,6 +2,8 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "FPSGrenadeData.h"
+#include "FPSKnifeData.h"
 #include "FPSWeapon.generated.h"
 
 class USkeletalMeshComponent;
@@ -12,6 +14,7 @@ class USoundBase;
 
 class UAnimationAsset;
 class AFPSGrenade;
+enum class EGrenadeNotify : uint8;
 
 UENUM(BlueprintType)
 enum class ELeftHandMode : uint8
@@ -24,10 +27,11 @@ enum class ELeftHandMode : uint8
 	Hidden
 };
 
+// Draw -> Idle -> PinPull -> Holding (pin out, spoon held, fuse not running) -> Throwing -> Release -> Recover -> Idle.
 UENUM(BlueprintType)
 enum class EGrenadeState : uint8
 {
-	Equip, Idle, PinPull, Hold, Throw, PostThrow
+	Draw, Idle, PinPull, Holding, Throwing, Release, Recover
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnAmmoChanged, int32, CurrentAmmo, int32, MaxAmmo);
@@ -91,8 +95,7 @@ public:
 
 	// --- Multiplayer: the server re-runs hits sent by the owning client; other players get effects only.
 	TArray<FVector> ServerFire(const FVector& EyeLocation, const TArray<FVector>& Directions, AController* InstigatorController);
-	void MeleeHit(const FVector& EyeLocation, const FVector& Direction, AController* InstigatorController);
-	void SpawnGrenade(const FVector& Location, const FVector& Velocity, AController* InstigatorController);
+	void SpawnGrenade(const FVector& Location, const FVector& Velocity, AController* InstigatorController, bool bThrown = true);
 	// Another player's shot: sound, tracers from MuzzleLocation, blood, and (unless the server already made them) bullet holes.
 	void PlayRemoteShotFX(const FVector& FromLocation, const FVector& MuzzleLocation, const TArray<FVector>& Impacts, bool bBulletHoles);
 	UStaticMeshComponent* GetDisplayMeshComponent() const { return DisplayMesh; }
@@ -102,13 +105,42 @@ public:
 	bool IsMelee() const { return bMelee; }
 	bool IsThrowable() const { return bThrowable; }
 
+	// --- Grenade (only meaningful when IsThrowable())
+	UFUNCTION(BlueprintPure, Category = "Weapon|Grenade")
 	EGrenadeState GetGrenadeState() const { return GrenadeState; }
 	// 0..1 progress through the current grenade state.
 	float GetGrenadeStateAlpha() const;
-	// 0 = underhand lob .. 1 = full overhand throw.
+	float GetGrenadeStateTime() const { return GrenadeStateTime; }
+	// 1 = strong overhand, 0.5 = medium, 0 = soft underhand (smoothed, for procedural poses).
 	float GetGrenadePower() const { return CurrentPower; }
-	// Primary = left mouse, secondary = right mouse.
+	EGrenadeThrowMode GetThrowMode() const { return ThrowMode; }
+	bool IsPinPulled() const { return bPinPulled; }
+	int32 GetGrenadeCount() const { return GrenadeCount; }
+	// Test helper.
+	void DebugSetGrenadeCount(int32 Count) { GrenadeCount = ServerGrenadeCount = Count; }
+	int32 GetServerGrenadeCount() const { return ServerGrenadeCount < 0 ? GetGrenadeMaxCount() : ServerGrenadeCount; }
+	int32 GetGrenadeMaxCount() const;
+	// The grenade's tuning: the assigned asset, or the class defaults.
+	const UFPSGrenadeData* GetGrenadeData() const;
+	// Primary = left mouse, secondary = right mouse. Throws happen on release only.
 	void SetGrenadeButton(bool bPrimary, bool bPressed);
+	// A notify from the owner's first-person arms montage.
+	void HandleFirstPersonNotify(EGrenadeNotify Notify);
+	// Owner's dotted arc while holding (world points); false when there is nothing to show.
+	bool GetTrajectoryPreview(TArray<FVector>& OutPoints) const;
+	// Seconds from the throw start to the release frame (montage notify, or the data asset fallback).
+	float GetReleaseDelay(EGrenadeThrowMode Mode, bool bFirstPerson) const;
+	float GetRecoverDelay(EGrenadeThrowMode Mode, bool bFirstPerson) const;
+	float GetThrowDuration(EGrenadeThrowMode Mode, bool bFirstPerson) const;
+	// Launch from the owner's camera: starts in front of the camera, or at the camera if that point is blocked.
+	void ComputeThrow(EGrenadeThrowMode Mode, FVector& OutLocation, FVector& OutVelocity) const;
+	// Server: the throw starts now; the projectile spawns at the release frame. False if not allowed.
+	bool ServerBeginThrow(EGrenadeThrowMode Mode);
+	// Server: drop a live grenade at the owner's feet (switch-away / death with the pin out).
+	void ServerDropLive();
+	void ServerCancelThrow();
+	// Death / forced cancel: everything stops and resets, the held model is shown again for the next draw.
+	void CancelGrenade();
 	void SetGrenadeDebug(bool bEnabled) { bGrenadeDebug = bEnabled; }
 	bool IsGrenadeDebug() const { return bGrenadeDebug; }
 
@@ -119,6 +151,7 @@ public:
 	int32 GetNumZoomLevels() const { return ZoomLevelFOV.Num() > 0 ? ZoomLevelFOV.Num() : (ScopedFOV > 0.f ? 1 : 0); }
 	float GetZoomFOV(int32 Level) const { return ZoomLevelFOV.IsValidIndex(Level - 1) ? ZoomLevelFOV[Level - 1] : ScopedFOV; }
 	bool IsBoltCycling() const { return bBoltCycling; }
+	bool IsBoltAction() const { return bBoltAction; }
 	// 0..1 through the bolt cycle (0 when not cycling).
 	float GetBoltAlpha() const;
 	float GetMoveSpeedScale(bool bScopedNow) const { return bScopedNow ? ScopedMoveSpeedScale : MoveSpeedScale; }
@@ -135,8 +168,27 @@ public:
 	// Hides the gun model (while looking through the scope) without unequipping it.
 	void SetModelHidden(bool bHideModel);
 
-	// 0..1..0 over a knife slash; the character moves the arm (and the knife with it) by this.
-	float GetSwingAmount() const;
+	// --- Knife (only meaningful when IsMelee())
+	const UFPSKnifeData* GetKnifeData() const;
+	EKnifeState GetKnifeState() const { return KnifeState; }
+	EKnifeAttack GetKnifeAttack() const { return KnifeState == EKnifeState::Attacking || KnifeState == EKnifeState::Recover ? CurrentAttack : EKnifeAttack::None; }
+	// Seconds into the current knife state (attacks: since the click, including the stab wind-up).
+	float GetKnifeStateTime() const { return KnifeStateTime; }
+	float GetKnifeStateAlpha() const;
+	// Primary = light slash (alternating), secondary = heavy stab. Attacks start on press.
+	void SetKnifeButton(bool bPrimary, bool bPressed);
+	void KnifeInspect();
+	// A notify from the owner's first-person arms montage.
+	void HandleKnifeNotify(EGrenadeNotify Notify);
+	float GetKnifeWindup(EKnifeAttack Attack, bool bFirstPerson) const;
+	float GetKnifeHitDelay(EKnifeAttack Attack, bool bFirstPerson) const;
+	float GetKnifeRecoverDelay(EKnifeAttack Attack, bool bFirstPerson) const;
+	float GetKnifeTotalTime(EKnifeAttack Attack, bool bFirstPerson) const;
+	// Server: start an attack; the sweep and damage happen at the hit frame. False if still on cooldown.
+	bool ServerBeginKnifeAttack(EKnifeAttack Attack);
+	void ServerCancelKnife();
+	// Death / switch: stop everything.
+	void CancelKnife();
 
 protected:
 	virtual void BeginPlay() override;
@@ -180,15 +232,9 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Melee")
 	bool bMelee = false;
 
+	// Damage, ranges, timings, sounds, impacts and montages (also the skin). Empty = UFPSKnifeData defaults.
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Melee")
-	float MeleeRange = 120.f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Melee")
-	float MeleeRadius = 12.f;
-
-	// Length of the slash animation (seconds).
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Melee")
-	float SwingDuration = 0.3f;
+	TObjectPtr<UFPSKnifeData> KnifeData;
 
 	// FOV for zoom 1, zoom 2, ... Empty = single zoom at ScopedFOV.
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Sniper")
@@ -298,68 +344,16 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
 	TObjectPtr<UStaticMesh> GrenadeMesh;
 
+	// Throw tuning, timings, inventory, sounds and montages. Empty = UFPSGrenadeData defaults.
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float MinThrowSpeed = 0.f;
+	TObjectPtr<UFPSGrenadeData> GrenadeData;
+
+	// Optional pin model attached to the grenade at PinSocket; hidden when the pin is pulled.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
+	TObjectPtr<UStaticMesh> PinMesh;
 
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float MaxThrowSpeed = 1900.f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float LobFloorSpeed = 350.f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float ThrowPitchOffset = 10.f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float PlayerVelocityScale = 1.25f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float GrenadeGravityScale = 0.4f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float GrenadeBounciness = 0.45f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float GrenadeFriction = 0.2f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float FuseTime = 1.6f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float EquipTime = 0.4f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float PinPullTime = 0.3f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float ThrowTime = 0.18f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float ReleaseFraction = 0.45f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float PostThrowTime = 0.6f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float LobPower = 0.2f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	float MediumPower = 0.5f;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	bool bAutoSwitchAfterThrow = false;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	bool bKeepGrenadeOnCancel = true;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	TObjectPtr<USoundBase> PinPullSound;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	TObjectPtr<USoundBase> SpoonSound;
-
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
-	TObjectPtr<USoundBase> ThrowSound;
+	FName PinSocket = TEXT("Pin");
 
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Grenade")
 	float ExplosionRadius = 400.f;
@@ -415,6 +409,10 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
 	float SpreadPerSprayShot = 0.07f;
+
+	// Most extra spread a long spray can add (degrees): the pattern, not randomness, decides where a spray goes.
+	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
+	float MaxSprayExtraSpread = 1.f;
 
 	// Spread never goes above this (degrees).
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon|Accuracy")
@@ -485,11 +483,31 @@ protected:
 
 private:
 	void Fire();
-	void MeleeSwing();
+	void TickKnife(float DeltaSeconds);
+	void OnKnifeEquipped();
+	void ApplyKnifeSkin();
+	void SetKnifeState(EKnifeState NewState);
+	bool TryKnifeAttack(EKnifeAttack Requested);
+	void OnKnifeHitEvent();
+	void OnKnifeRecoverEvent();
+	bool KnifeSweep(EKnifeAttack Attack, FHitResult& OutHit) const;
+	void ServerKnifeHit();
 	void SetGrenadeState(EGrenadeState NewState);
 	float GetGrenadeStateDuration() const;
-	void ComputeThrow(FVector& OutLocation, FVector& OutVelocity) const;
-	void ReleaseGrenade(bool bDropAtFeet);
+	void TickGrenade(float DeltaSeconds);
+	EGrenadeThrowMode ModeFromButtons() const;
+	void StartPinPull();
+	void StartThrow();
+	// Owner-side events, fired by the first-person notify or by the fallback timeline (once per action).
+	void OnPinPulledEvent();
+	void OnReleaseEvent();
+	void OnRecoverEvent();
+	void FinishThrow();
+	void ServerReleaseGrenade();
+	void SetPinVisible(bool bVisible);
+	void OnGrenadeEquipped();
+	void CancelGrenadeOnSwitch();
+	void ResetGrenadeFlags();
 	void DrawGrenadeDebug() const;
 	void TickBolt();
 	void EjectShell();
@@ -512,13 +530,40 @@ private:
 	FTimerHandle TimerHandle_ShotTimerExpired;
 	FTimerHandle TimerHandle_Reload;
 	FTimerHandle TimerHandle_HideFX;
-	float SwingStartTime = -100.f;
-	EGrenadeState GrenadeState = EGrenadeState::Equip;
+	EKnifeState KnifeState = EKnifeState::Draw;
+	EKnifeAttack CurrentAttack = EKnifeAttack::None;
+	float KnifeStateTime = 0.f;
+	float KnifeDrawDuration = 0.f;
+	float KnifeInspectDuration = 0.f;
+	bool bNextSlashB = false;
+	bool bKnifeHitDone = false;
+	bool bKnifeRecoverDone = false;
+	bool bKnifePrimaryHeld = false;
+	bool bKnifeSecondaryHeld = false;
+	EKnifeAttack ServerKnifeAttack = EKnifeAttack::None;
+	float ServerNextKnifeTime = 0.f;
+	FTimerHandle TimerHandle_ServerKnifeHit;
+	EGrenadeState GrenadeState = EGrenadeState::Draw;
 	float GrenadeStateTime = 0.f;
 	float CurrentPower = 1.f;
+	EGrenadeThrowMode ThrowMode = {};
 	bool bPrimaryHeld = false;
 	bool bSecondaryHeld = false;
-	bool bGrenadeReleased = false;
+	bool bPinPulled = false;
+	bool bPinEventDone = false;
+	bool bReleaseEventDone = false;
+	bool bRecoverEventDone = false;
+	// Buttons were let go during the pin pull: throw as soon as it finishes.
+	bool bThrowQueued = false;
+	float LastBothHeldTime = -100.f;
+	int32 GrenadeCount = -1;
+	// Server copy of the count and the pending release.
+	int32 ServerGrenadeCount = -1;
+	EGrenadeThrowMode ServerThrowMode = {};
+	FTimerHandle TimerHandle_ServerRelease;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> PinComponent;
 	bool bGrenadeDebug = false;
 	int32 DebugFreezeState = -1;
 	bool bBoltCycling = false;

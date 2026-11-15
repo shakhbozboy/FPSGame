@@ -154,6 +154,14 @@ pub fn router(shared: Shared) -> Router {
         .layer(middleware::from_fn(log_request))
 }
 
+/// Probe a game sends to find backends on the LAN, and the answer (the backend's HTTP port).
+/// Fixed, tiny reply to an exact probe only, so it can't be used to bounce traffic at others.
+const DISCOVERY_PROBE: &[u8] = b"FPS_DISCOVER_V1";
+
+fn discovery_reply(packet: &[u8], http_port: u16) -> Option<String> {
+    (packet == DISCOVERY_PROBE).then(|| format!("FPS_BACKEND_V1 {http_port}"))
+}
+
 fn is_lan_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
@@ -204,6 +212,25 @@ async fn main() {
         }
     });
 
+    // LAN discovery: games on the same network broadcast a probe and learn this backend's HTTP port.
+    let discovery_port: u16 = env_or("FPS_DISCOVERY_PORT", 8081u16);
+    let http_port = bind.port();
+    tokio::spawn(async move {
+        match tokio::net::UdpSocket::bind(("0.0.0.0", discovery_port)).await {
+            Ok(socket) => {
+                tracing::info!(discovery_port, "answering LAN discovery");
+                let mut buf = [0u8; 64];
+                loop {
+                    let Ok((len, from)) = socket.recv_from(&mut buf).await else { continue };
+                    if let Some(reply) = discovery_reply(&buf[..len], http_port) {
+                        let _ = socket.send_to(reply.as_bytes(), from).await;
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(discovery_port, error = %e, "LAN discovery disabled (port in use?)"),
+        }
+    });
+
     let listener = tokio::net::TcpListener::bind(bind).await.expect("could not bind backend address");
     tracing::info!(%bind, min_match = config.min_match_size, fill_after = ?config.fill_after, "FPSGame backend listening");
     axum::serve(listener, router(shared).into_make_service_with_connect_info::<SocketAddr>())
@@ -212,6 +239,19 @@ async fn main() {
         })
         .await
         .unwrap();
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::discovery_reply;
+
+    #[test]
+    fn answers_only_the_exact_probe() {
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1", 8080).as_deref(), Some("FPS_BACKEND_V1 8080"));
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1 extra", 8080), None);
+        assert_eq!(discovery_reply(b"hello", 8080), None);
+        assert_eq!(discovery_reply(b"", 8080), None);
+    }
 }
 
 #[cfg(test)]

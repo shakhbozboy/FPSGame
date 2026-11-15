@@ -2,6 +2,8 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Character.h"
+#include "FPSGrenadeData.h"
+#include "FPSKnifeData.h"
 #include "FPSCharacter.generated.h"
 
 class UCameraComponent;
@@ -11,7 +13,9 @@ class UInputAction;
 class AFPSWeapon;
 class UAnimationAsset;
 class UPoseableMeshComponent;
+class UAnimMontage;
 struct FInputActionValue;
+enum class EGrenadeNotify : uint8;
 
 UCLASS()
 class FPSGAME_API AFPSCharacter : public ACharacter
@@ -38,6 +42,11 @@ public:
 		}
 	}
 	double GetBodyReloadTime() const { return BodyReloadTime; }
+	// Last knife slash / grenade throw seen on this machine; the body plays an arm swing from it.
+	double GetBodyMeleeTime() const { return BodyMeleeTime; }
+	// What the body holds: 0 = gun, 1 = knife, 2 = grenade (works for other players' copies too).
+	int32 GetHeldKind() const;
+	double GetBodyThrowTime() const { return BodyThrowTime; }
 
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 	virtual void NotifyControllerChanged() override;
@@ -71,11 +80,84 @@ public:
 	UFUNCTION(Server, Reliable)
 	void ServerFireShots(int32 InSlot, FVector EyeLocation, const TArray<FVector>& Directions);
 
+	// --- Knife. The owner predicts the first-person swing; the server sweeps and damages at the hit frame.
 	UFUNCTION(Server, Reliable)
-	void ServerMelee(int32 InSlot, FVector EyeLocation, FVector Direction);
+	void Server_KnifeAttack(int32 InSlot, EKnifeAttack Attack);
+
+	UFUNCTION(Server, Unreliable)
+	void Server_KnifeInspect(bool bStart);
+
+	// Cosmetic: other players' copies play the third-person attack (the owner never replays it).
+	UFUNCTION(NetMulticast, Reliable)
+	void Multicast_PlayKnifeAttack(EKnifeAttack AttackType);
+
+	UFUNCTION(NetMulticast, Unreliable)
+	void Multicast_KnifeInspect(bool bStart);
+
+	// Blood / decal / hit sound at the hit point, for everyone.
+	UFUNCTION(NetMulticast, Unreliable)
+	void Multicast_KnifeImpact(FVector_NetQuantize Point, FVector_NetQuantizeNormal Normal, FVector_NetQuantizeNormal Direction,
+		uint8 Surface, bool bFlesh, AActor* HitActor);
+
+	// Called by AFPSWeapon on the owning machine.
+	void OnKnifeDraw(AFPSWeapon* Weapon, UAnimMontage* Montage);
+	void OnKnifeInspect(AFPSWeapon* Weapon, UAnimMontage* Montage, bool bStart);
+	void OnKnifeAttackStarted(AFPSWeapon* Weapon, EKnifeAttack Attack);
+
+	// Body animation state (works for other players' copies too).
+	UFUNCTION(BlueprintPure, Category = "Knife")
+	bool IsKnifeEquipped() const { return GetHeldKind() == 1; }
+	UFUNCTION(BlueprintPure, Category = "Knife")
+	EKnifeAttack GetKnifeAttackType() const;
+	UFUNCTION(BlueprintPure, Category = "Knife")
+	bool IsKnifeInspecting() const;
+
+	// Console / key: knife inspect.
+	UFUNCTION(Exec)
+	void Inspect();
+
+	// --- Grenade. The owner predicts the first-person side; the server runs the release and spawns the projectile.
+	UFUNCTION(Server, Reliable)
+	void Server_GrenadePinPull(int32 InSlot);
 
 	UFUNCTION(Server, Reliable)
-	void ServerThrowGrenade(int32 InSlot, FVector Location, FVector Velocity);
+	void Server_GrenadeThrow(int32 InSlot, EGrenadeThrowMode Mode);
+
+	// bDropLive: the pin was out when switching away and the grenade is dropped at the feet.
+	UFUNCTION(Server, Reliable)
+	void Server_GrenadeCancel(int32 InSlot, bool bDropLive);
+
+	// Cosmetic: other players' copies play the third-person pin-pull / throw (the owner never replays it).
+	UFUNCTION(NetMulticast, Reliable)
+	void Multicast_PlayPinPullMontage();
+
+	UFUNCTION(NetMulticast, Reliable)
+	void Multicast_PlayThrowMontage(EGrenadeThrowMode ThrowMode, bool bLastGrenade);
+
+	// Called by AFPSWeapon on the owning machine.
+	void OnGrenadeDraw(AFPSWeapon* Weapon);
+	void OnGrenadePinPullStarted(AFPSWeapon* Weapon);
+	void OnGrenadeThrowStarted(AFPSWeapon* Weapon, EGrenadeThrowMode Mode);
+	void OnGrenadeCancelled(AFPSWeapon* Weapon, bool bDropLive);
+	// Notify_PinPulled / Notify_Release / Notify_Recover from either mesh.
+	void HandleGrenadeNotify(EGrenadeNotify Notify, USkeletalMeshComponent* MeshComp);
+	// Camera position and aim, valid on the owner and on the server.
+	void GetThrowViewPoint(FVector& OutLocation, FRotator& OutRotation) const;
+
+	// Body animation state (works for other players' copies too).
+	UFUNCTION(BlueprintPure, Category = "Grenade")
+	bool IsHoldingGrenade() const { return GetHeldKind() == 2; }
+	UFUNCTION(BlueprintPure, Category = "Grenade")
+	EGrenadeThrowMode GetGrenadeThrowMode() const;
+	UFUNCTION(BlueprintPure, Category = "Grenade")
+	bool IsGrenadePinPulled() const;
+	double GetBodyPinPullTime() const { return BodyPinPullTime; }
+	// The grenade in the third-person hand is hidden from the release frame until the next draw.
+	void SetThirdPersonGrenadeVisible(bool bVisible);
+
+	// Knife slash (bThrow = false) or grenade throw (true) shown on everyone's copy of this player.
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastActionFX(bool bThrow);
 
 	UFUNCTION(NetMulticast, Unreliable)
 	void MulticastShotFX(int32 InSlot, const TArray<FVector>& Impacts);
@@ -86,6 +168,10 @@ public:
 	// Played to the player who got shot: body-hit sound, or the headshot sound if one is set up.
 	UFUNCTION(Client, Unreliable)
 	void ClientTookHit(bool bHeadshot);
+
+	// Sent to the victim with where the damage came from, for the red direction indicator.
+	UFUNCTION(Client, Unreliable)
+	void ClientDamageFrom(FVector_NetQuantize SourceLocation);
 
 	// Helmet: a headshot on a helmeted player plays the helmet clink, otherwise the bare headshot sound.
 	// Everyone spawns with one for now (no armor shop yet). Console: Helmet  (takes yours off / puts it on).
@@ -131,6 +217,11 @@ public:
 	void ShowHitMarker(bool bHeadshot);
 	float GetHitMarkerAge() const;
 	bool WasHitMarkerHeadshot() const { return bHitMarkerHead; }
+
+	// Recent "shot from here" indicators (world source position and when it arrived).
+	struct FDamageIndicator { FVector Source; float Time; };
+	const TArray<FDamageIndicator>& GetDamageIndicators() const { return DamageIndicators; }
+	static constexpr float DamageIndicatorDuration = 1.5f;
 
 	// Spawns a practice dummy (and optionally a thin wall in front of it) where you are looking.
 	UFUNCTION(Exec)
@@ -277,6 +368,26 @@ protected:
 	// Time of the last shot seen on this machine; the body animation plays the fire clip from it.
 	double BodyFireTime = -100.0;
 	double BodyReloadTime = -100.0;
+	double BodyMeleeTime = -100.0;
+	double BodyThrowTime = -100.0;
+	double BodyPinPullTime = -100.0;
+	EKnifeAttack BodyKnifeAttack = EKnifeAttack::None;
+	bool bBodyKnifeInspecting = false;
+	FTimerHandle TimerHandle_KnifeStabHit;
+	const UFPSKnifeData* GetHeldKnifeData() const;
+	EGrenadeThrowMode BodyThrowMode = EGrenadeThrowMode::Strong;
+	bool bBodyLastGrenade = false;
+	FTimerHandle TimerHandle_TPGrenadeRelease;
+	FTimerHandle TimerHandle_TPGrenadeShow;
+	void PlayThirdPersonGrenadeMontage(UAnimMontage* Montage);
+	const UFPSGrenadeData* GetHeldGrenadeData() const;
+
+	// Seen by other players: pin is out / the throw mode being held.
+	UPROPERTY(Replicated)
+	bool bRepGrenadePinPulled = false;
+
+	UPROPERTY(Replicated)
+	EGrenadeThrowMode RepGrenadeThrowMode = EGrenadeThrowMode::Strong;
 	float ShakeStrength = 0.f;
 	float ShakeAge = 10.f;
 
@@ -505,6 +616,7 @@ protected:
 	FRotator ScopeSway = FRotator::ZeroRotator;
 	float HitMarkerTime = -100.f;
 	bool bHitMarkerHead = false;
+	TArray<FDamageIndicator> DamageIndicators;
 	void SetZoomLevel(int32 NewLevel);
 	void AimAt(const FVector& Target);
 	FVector ThrowPoseLocation = FVector::ZeroVector;
@@ -514,6 +626,7 @@ protected:
 	int32 LastGrenadeState = -1;
 	bool bGrenadeLeftArmShown = false;
 	void UpdateGrenadePose(FVector& MotionLocation, FRotator& MotionRotation);
+	void UpdateKnifePose(FVector& MotionLocation, FRotator& MotionRotation);
 	void OnSecondaryPressed();
 	void OnSecondaryReleased();
 	void ToggleScope();
@@ -521,6 +634,10 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category = "Input")
 	TObjectPtr<UInputAction> LastWeaponAction;
+
+	// Knife inspect key (optional; the "Inspect" console command works too).
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> InspectAction;
 
 	UPROPERTY(EditDefaultsOnly, Category = "Input")
 	TObjectPtr<UInputAction> ThirdPersonAction;

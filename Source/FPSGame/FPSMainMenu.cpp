@@ -238,6 +238,19 @@ void SFPSMainMenu::Construct(const FArguments& InArgs)
 						[
 							MakeButton(FText::FromString(TEXT("Host game")), FOnClicked::CreateSP(this, &SFPSMainMenu::OnHost), 16)
 						]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0, 0, 8, 0)
+						[
+							SNew(SButton)
+							.HAlign(HAlign_Center)
+							.VAlign(VAlign_Center)
+							.ContentPadding(FMargin(18.f, 8.f))
+							.IsEnabled_Lambda([this]() { return !bStartingLan; })
+							.ToolTipText(FText::FromString(TEXT("Runs the server browser on this PC too, so players on the same network find this game under Refresh")))
+							.OnClicked(FOnClicked::CreateSP(this, &SFPSMainMenu::OnHostLan))
+							[
+								SNew(STextBlock).Text_Lambda([this]() { return FText::FromString(bStartingLan ? TEXT("Starting...") : TEXT("Host on LAN")); }).Font(Font(16, true))
+							]
+						]
 						+ SHorizontalBox::Slot().AutoWidth()
 						[
 							MakeButton(FText::FromString(TEXT("Quit")), FOnClicked::CreateSP(this, &SFPSMainMenu::OnQuit), 16)
@@ -277,7 +290,7 @@ void SFPSMainMenu::RebuildServerList()
 	FString Key;
 	for (const FBackendServerEntry& S : Servers)
 	{
-		Key += FString::Printf(TEXT("%s|%s|%d|%d;"), *S.Name, *S.Endpoint(), S.Players, S.MaxPlayers);
+		Key += FString::Printf(TEXT("%s|%s|%d|%d|%d;"), *S.Name, *S.Endpoint(), S.Players, S.MaxPlayers, S.bLan ? 1 : 0);
 	}
 	if (Key == ServersKey && ServerList->NumSlots() > 0)
 	{
@@ -307,7 +320,7 @@ void SFPSMainMenu::RebuildServerList()
 				+ SVerticalBox::Slot().AutoHeight()
 				[
 					SNew(STextBlock)
-					.Text(FText::FromString(FString::Printf(TEXT("%s   %d/%d players   %s"), *S.Map, S.Players, S.MaxPlayers, *S.Endpoint())))
+					.Text(FText::FromString(FString::Printf(TEXT("%s%s   %d/%d players   %s"), S.bLan ? TEXT("[LAN]   ") : TEXT(""), *S.Map, S.Players, S.MaxPlayers, *S.Endpoint())))
 					.Font(Font(11)).ColorAndOpacity(FLinearColor(0.7f, 0.7f, 0.7f))
 				]
 			]
@@ -336,16 +349,60 @@ FReply SFPSMainMenu::OnRefresh()
 
 FReply SFPSMainMenu::OnHost()
 {
+	if (UFPSBackendSubsystem* B = Backend())
+	{
+		B->UseConfiguredBackendForHosting();
+	}
+	StartListenServer();
+	return FReply::Handled();
+}
+
+FReply SFPSMainMenu::OnHostLan()
+{
+	UFPSBackendSubsystem* B = Backend();
+	if (!B || bStartingLan)
+	{
+		return FReply::Handled();
+	}
+	bStartingLan = true;
+	if (StatusText.IsValid())
+	{
+		StatusText->SetText(FText::FromString(TEXT("Starting the LAN server on this PC...")));
+	}
+	TWeakPtr<SFPSMainMenu> WeakThis = SharedThis(this);
+	B->PrepareLanHost([WeakThis](bool bOk, const FString& Error)
+	{
+		const TSharedPtr<SFPSMainMenu> Menu = WeakThis.Pin();
+		if (!Menu.IsValid())
+		{
+			return;
+		}
+		Menu->bStartingLan = false;
+		if (!bOk)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[MENU] LAN host failed: %s"), *Error);
+			if (Menu->StatusText.IsValid())
+			{
+				Menu->StatusText->SetText(FText::FromString(Error));
+			}
+			return;
+		}
+		Menu->StartListenServer();
+	});
+	return FReply::Handled();
+}
+
+void SFPSMainMenu::StartListenServer()
+{
 	APlayerController* P = PC.Get();
 	if (!P)
 	{
-		return FReply::Handled();
+		return;
 	}
 	const FString Options = TEXT("listen") + TravelOptions();
 	UE_LOG(LogTemp, Warning, TEXT("[MENU] host TestMap ?%s"), *Options);
 	Close();
 	UGameplayStatics::OpenLevel(P, FName(TEXT("/Game/Maps/TestMap")), true, Options);
-	return FReply::Handled();
 }
 
 FReply SFPSMainMenu::OnJoinIp()
