@@ -21,6 +21,7 @@
 #include "IPAddress.h"
 #include "Misc/Paths.h"
 #include "HAL/PlatformProcess.h"
+#include "Misc/Guid.h"
 
 namespace
 {
@@ -74,6 +75,58 @@ namespace
 
 namespace
 {
+	bool ParseIpv4(const FString& Ip, int32 (&Octets)[4])
+	{
+		TArray<FString> Parts;
+		if (Ip.ParseIntoArray(Parts, TEXT("."), false) != 4)
+		{
+			return false;
+		}
+		for (int32 i = 0; i < 4; ++i)
+		{
+			if (Parts[i].IsEmpty() || Parts[i].Len() > 3 || !Parts[i].IsNumeric())
+			{
+				return false;
+			}
+			Octets[i] = FCString::Atoi(*Parts[i]);
+			if (Octets[i] > 255)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// 10/8, 172.16/12, 192.168/16, 127/8: addresses a LAN game may come from or point to.
+	bool IsPrivateOrLoopbackIpv4(const FString& Ip)
+	{
+		int32 O[4];
+		return ParseIpv4(Ip, O) && (O[0] == 10 || O[0] == 127 || (O[0] == 172 && O[1] >= 16 && O[1] <= 31) || (O[0] == 192 && O[1] == 168));
+	}
+
+	// Something players are sent to with ClientTravel: an IPv4 literal or a plain host name.
+	// No '?', '/', '#', ':' or spaces, so a server list entry can't add travel options or a path.
+	bool IsValidServerAddress(const FString& Address)
+	{
+		int32 O[4];
+		if (ParseIpv4(Address, O))
+		{
+			return true;
+		}
+		if (Address.IsEmpty() || Address.Len() > 253 || Address.StartsWith(TEXT("-")) || Address.Contains(TEXT("..")))
+		{
+			return false;
+		}
+		for (const TCHAR C : Address)
+		{
+			if (!FChar::IsAlnum(C) && C != TEXT('-') && C != TEXT('.'))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
 	// "/servers" JSON -> entries. LanIp: the LAN backend's address; a host on that PC registered as loopback,
 	// so players elsewhere on the network reach it at the address that answered discovery.
 	bool ParseServerList(const FHttpResponsePtr& Response, TArray<FBackendServerEntry>& Out, const FString& LanIp = FString())
@@ -90,7 +143,7 @@ namespace
 			{
 				continue;
 			}
-			FBackendServerEntry& Entry = Out.AddDefaulted_GetRef();
+			FBackendServerEntry Entry;
 			Obj->TryGetStringField(TEXT("id"), Entry.Id);
 			Entry.Name = Obj->GetStringField(TEXT("name"));
 			Entry.Address = Obj->GetStringField(TEXT("address"));
@@ -105,7 +158,19 @@ namespace
 				{
 					Entry.Address = LanIp;
 				}
+				// A LAN backend may only point players at private addresses (its own PC or others on the LAN).
+				if (!IsPrivateOrLoopbackIpv4(Entry.Address))
+				{
+					UE_LOG(LogTemp, Warning, TEXT("[BACKEND] ignoring LAN entry '%s' with non-private address %s"), *Entry.Name, *Entry.Address);
+					continue;
+				}
 			}
+			if (!IsValidServerAddress(Entry.Address) || Entry.Port < 1 || Entry.Port > 65535)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("[BACKEND] ignoring server '%s' with invalid endpoint %s:%d"), *Entry.Name, *Entry.Address, Entry.Port);
+				continue;
+			}
+			Out.Add(MoveTemp(Entry));
 		}
 		return true;
 	}
@@ -465,17 +530,24 @@ FString UFPSBackendSubsystem::FindLanBackendExe() const
 {
 	TArray<FString> Candidates;
 	FString Configured;
-	if (GConfig->GetString(TEXT("FPSBackend"), TEXT("LanBackendExe"), Configured, GGameIni) && !Configured.IsEmpty())
+	// Only fixed places inside the project or the game's install folder: never the working directory,
+	// so a planted fps-backend.exe next to a shortcut or in Downloads is never run.
+	const FString ProjectDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	const FString InstallDir = FPaths::ConvertRelativePathToFull(FPlatformProcess::BaseDir());
+	if (GConfig->GetString(TEXT("FPSBackend"), TEXT("LanBackendExe"), Configured, GGameIni) && !Configured.IsEmpty() && FPaths::IsRelative(Configured))
 	{
-		Candidates.Add(FPaths::IsRelative(Configured) ? FPaths::Combine(FPaths::ProjectDir(), Configured) : Configured);
+		Candidates.Add(FPaths::Combine(ProjectDir, Configured)); // relative to the project only
 	}
-	Candidates.Add(FPaths::Combine(FPaths::ProjectDir(), TEXT("Backend/target/release/fps-backend.exe")));
-	Candidates.Add(FPaths::Combine(FPaths::ProjectDir(), TEXT("Backend/fps-backend.exe")));
-	Candidates.Add(FPaths::Combine(FPaths::LaunchDir(), TEXT("fps-backend.exe")));
+	Candidates.Add(FPaths::Combine(ProjectDir, TEXT("Backend/target/release/fps-backend.exe")));
+	Candidates.Add(FPaths::Combine(ProjectDir, TEXT("Backend/fps-backend.exe")));
+	Candidates.Add(FPaths::Combine(InstallDir, TEXT("fps-backend.exe")));
 	for (const FString& Candidate : Candidates)
 	{
-		const FString Full = FPaths::ConvertRelativePathToFull(Candidate);
-		if (FPaths::FileExists(Full))
+		FString Full = FPaths::ConvertRelativePathToFull(Candidate);
+		FPaths::NormalizeFilename(Full);
+		FPaths::CollapseRelativeDirectories(Full);
+		const bool bInside = FPaths::IsUnderDirectory(Full, ProjectDir) || FPaths::IsUnderDirectory(Full, InstallDir);
+		if (bInside && FPaths::FileExists(Full))
 		{
 			return Full;
 		}
@@ -606,7 +678,8 @@ void UFPSBackendSubsystem::DiscoverLan()
 			}
 		}
 	}
-	static const char Probe[] = "FPS_DISCOVER_V1";
+	DiscoveryNonce = FGuid::NewGuid().ToString(EGuidFormats::Digits).ToLower(); // 32 hex digits
+	const FTCHARToUTF8 Probe(*(FString(TEXT("FPS_DISCOVER_V1 ")) + DiscoveryNonce));
 	for (const FString& Target : Targets)
 	{
 		bool bValid = false;
@@ -616,7 +689,7 @@ void UFPSBackendSubsystem::DiscoverLan()
 		int32 Sent = 0;
 		if (bValid)
 		{
-			DiscoverySocket->SendTo(reinterpret_cast<const uint8*>(Probe), sizeof(Probe) - 1, Sent, *To);
+			DiscoverySocket->SendTo(reinterpret_cast<const uint8*>(Probe.Get()), Probe.Length(), Sent, *To);
 		}
 	}
 	DiscoveryEndTime = FPlatformTime::Seconds() + DiscoverySeconds;
@@ -639,18 +712,25 @@ bool UFPSBackendSubsystem::TickDiscovery(float DeltaTime)
 		{
 			break;
 		}
-		const FString Reply = FString(Read, UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Buffer)));
-		FString Port;
-		if (Reply.Split(TEXT("FPS_BACKEND_V1 "), nullptr, &Port) && Port.IsNumeric())
+		// Expected: "FPS_BACKEND_V1 <port> <our nonce>" from a private address. Anything else is ignored.
+		const FUTF8ToTCHAR Converted(reinterpret_cast<const ANSICHAR*>(Buffer), Read);
+		const FString Reply(Converted.Length(), Converted.Get());
+		TArray<FString> Parts;
+		Reply.ParseIntoArrayWS(Parts);
+		const FString Ip = From->ToString(false);
+		const int32 PortNum = Parts.Num() == 3 && Parts[1].IsNumeric() && Parts[1].Len() <= 5 ? FCString::Atoi(*Parts[1]) : 0;
+		if (Parts.Num() != 3 || Parts[0] != TEXT("FPS_BACKEND_V1") || Parts[2] != DiscoveryNonce || PortNum < 1 || PortNum > 65535
+			|| !IsPrivateOrLoopbackIpv4(Ip))
 		{
-			const FString Ip = From->ToString(false);
-			const FString Key = Ip + TEXT(":") + Port;
-			if (!DiscoveredBackends.Contains(Key))
-			{
-				DiscoveredBackends.Add(Key);
-				UE_LOG(LogTemp, Warning, TEXT("[BACKEND] found LAN backend %s"), *Key);
-				FetchLanServers(Ip, FCString::Atoi(*Port));
-			}
+			UE_LOG(LogTemp, Verbose, TEXT("[BACKEND] ignored discovery reply from %s"), *Ip);
+			continue;
+		}
+		const FString Key = FString::Printf(TEXT("%s:%d"), *Ip, PortNum);
+		if (!DiscoveredBackends.Contains(Key))
+		{
+			DiscoveredBackends.Add(Key);
+			UE_LOG(LogTemp, Warning, TEXT("[BACKEND] found LAN backend %s"), *Key);
+			FetchLanServers(Ip, PortNum);
 		}
 	}
 	if (FPlatformTime::Seconds() >= DiscoveryEndTime)

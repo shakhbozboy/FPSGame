@@ -80,7 +80,10 @@ async fn list_servers(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<So
 }
 
 async fn register(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(req): Json<RegisterRequest>) -> impl IntoResponse {
-    let address = req.address.filter(|a| !a.trim().is_empty()).unwrap_or_else(|| peer.ip().to_string());
+    let address = req.address.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or_else(|| peer.ip().to_string());
+    if !is_valid_server_address(&address) || req.port == 0 {
+        return (StatusCode::BAD_REQUEST, "invalid address or port").into_response();
+    }
     let name = if req.name.trim().is_empty() { format!("Server {address}") } else { req.name.chars().take(48).collect() };
     let mut backend = b.lock().unwrap();
     let (id, token) = backend.register_server(name.clone(), address.clone(), req.port, req.map, req.max_players.min(64), Instant::now());
@@ -93,7 +96,7 @@ async fn register(State(b): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
     }
     drop(backend);
     tracing::info!(%id, %name, endpoint = %format!("{address}:{}", req.port), "server registered");
-    Json(json!({"id": id, "token": token, "heartbeat_secs": 5}))
+    Json(json!({"id": id, "token": token, "heartbeat_secs": 5})).into_response()
 }
 
 async fn heartbeat(State(b): State<Shared>, Path(id): Path<Uuid>, Json(req): Json<HeartbeatRequest>) -> Response {
@@ -154,12 +157,29 @@ pub fn router(shared: Shared) -> Router {
         .layer(middleware::from_fn(log_request))
 }
 
-/// Probe a game sends to find backends on the LAN, and the answer (the backend's HTTP port).
-/// Fixed, tiny reply to an exact probe only, so it can't be used to bounce traffic at others.
-const DISCOVERY_PROBE: &[u8] = b"FPS_DISCOVER_V1";
+/// Probe a game sends to find backends on the LAN: "FPS_DISCOVER_V1 <nonce>" (nonce: 16-32 hex digits).
+/// Reply: "FPS_BACKEND_V1 <http port> <nonce>". The echoed nonce lets the game ignore replies to probes
+/// it never sent; the reply is tiny and only sent to well-formed probes, so it can't amplify traffic.
+const DISCOVERY_PREFIX: &str = "FPS_DISCOVER_V1 ";
 
 fn discovery_reply(packet: &[u8], http_port: u16) -> Option<String> {
-    (packet == DISCOVERY_PROBE).then(|| format!("FPS_BACKEND_V1 {http_port}"))
+    let nonce = std::str::from_utf8(packet).ok()?.strip_prefix(DISCOVERY_PREFIX)?;
+    let valid = (16..=32).contains(&nonce.len()) && nonce.bytes().all(|c| c.is_ascii_hexdigit());
+    valid.then(|| format!("FPS_BACKEND_V1 {http_port} {nonce}"))
+}
+
+/// A server address players will be sent to: an IP literal, or a plain host name (letters, digits, '-', '.').
+/// Nothing that could add URL options or a path to the travel URL (no '?', '/', '#', ':', spaces).
+fn is_valid_server_address(address: &str) -> bool {
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    !address.is_empty()
+        && address.len() <= 253
+        && address.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
 
 fn is_lan_ip(ip: &std::net::IpAddr) -> bool {
@@ -246,11 +266,23 @@ mod discovery_tests {
     use super::discovery_reply;
 
     #[test]
-    fn answers_only_the_exact_probe() {
-        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1", 8080).as_deref(), Some("FPS_BACKEND_V1 8080"));
-        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1 extra", 8080), None);
+    fn echoes_the_nonce_of_well_formed_probes_only() {
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1 0123456789abcdef", 8080).as_deref(), Some("FPS_BACKEND_V1 8080 0123456789abcdef"));
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1", 8080), None); // old probe without nonce
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1 short", 8080), None);
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1 0123456789abcdefXYZ", 8080), None);
+        assert_eq!(discovery_reply(b"FPS_DISCOVER_V1 0123456789abcdef0123456789abcdef00", 8080), None);
         assert_eq!(discovery_reply(b"hello", 8080), None);
         assert_eq!(discovery_reply(b"", 8080), None);
+    }
+
+    #[test]
+    fn server_addresses_cannot_carry_url_parts() {
+        use super::is_valid_server_address as ok;
+        assert!(ok("192.168.1.10") && ok("::1") && ok("game.example.com") && ok("my-pc"));
+        for bad in ["", "1.2.3.4?listen", "host/evil", "host#x", "a b", "host:7777", "-bad.com", "a..b", "evil?game=x"] {
+            assert!(!ok(bad), "{bad}");
+        }
     }
 }
 

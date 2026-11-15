@@ -540,20 +540,20 @@ void AFPSCharacter::UpdateKnifePose(FVector& MotionLocation, FRotator& MotionRot
 		}
 	};
 	// Keys in fractions of the attack, location (fwd, right, up), rotation.
-	static const FKey SlashKeys[] = {
+	static const FKey ViewSlashKeys[] = {
 		{ 0.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
 		{ 0.22f, FVector(-3.f, 7.f, 7.f), FRotator(12.f, 18.f, 28.f) },
 		{ 0.50f, FVector(14.f, -15.f, -7.f), FRotator(-16.f, -38.f, -42.f) },
 		{ 1.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
 	};
-	static const FKey StabKeys[] = {
+	static const FKey ViewStabKeys[] = {
 		{ 0.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
 		{ 0.30f, FVector(-9.f, 3.f, 4.f), FRotator(8.f, 6.f, 10.f) },   // wind-up: pulled back
 		{ 0.42f, FVector(22.f, -3.f, 1.f), FRotator(-6.f, -4.f, 0.f) }, // thrust
 		{ 0.60f, FVector(18.f, -2.f, 0.f), FRotator(-4.f, -3.f, 0.f) },
 		{ 1.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
 	};
-	static const FKey InspectKeys[] = {
+	static const FKey ViewInspectKeys[] = {
 		{ 0.00f, FVector(0.f, 0.f, 0.f), FRotator(0.f, 0.f, 0.f) },
 		{ 0.20f, FVector(4.f, -6.f, 6.f), FRotator(10.f, -25.f, 0.f) },
 		{ 0.50f, FVector(4.f, -6.f, 6.f), FRotator(10.f, -25.f, 180.f) }, // flipped in the hand
@@ -565,15 +565,15 @@ void AFPSCharacter::UpdateKnifePose(FVector& MotionLocation, FRotator& MotionRot
 	const float T = CurrentWeapon->GetKnifeStateAlpha();
 	if (State == EKnifeState::Inspect)
 	{
-		Sample(InspectKeys, UE_ARRAY_COUNT(InspectKeys), T, 1.f);
+		Sample(ViewInspectKeys, UE_ARRAY_COUNT(ViewInspectKeys), T, 1.f);
 	}
 	else if (Attack == EKnifeAttack::Stab)
 	{
-		Sample(StabKeys, UE_ARRAY_COUNT(StabKeys), T, 1.f);
+		Sample(ViewStabKeys, UE_ARRAY_COUNT(ViewStabKeys), T, 1.f);
 	}
 	else if (Attack == EKnifeAttack::SlashA || Attack == EKnifeAttack::SlashB)
 	{
-		Sample(SlashKeys, UE_ARRAY_COUNT(SlashKeys), T, Attack == EKnifeAttack::SlashB ? -1.f : 1.f);
+		Sample(ViewSlashKeys, UE_ARRAY_COUNT(ViewSlashKeys), T, Attack == EKnifeAttack::SlashB ? -1.f : 1.f);
 	}
 }
 

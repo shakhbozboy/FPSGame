@@ -86,6 +86,8 @@ private:
 	FTSTicker::FDelegateHandle DiscoveryTicker;
 	double DiscoveryEndTime = 0.0;
 	TSet<FString> DiscoveredBackends;
+	// Random per probe; only replies that echo it are accepted.
+	FString DiscoveryNonce;
 	TArray<FBackendServerEntry> RemoteServers;
 	TArray<FBackendServerEntry> LanServers;
 
