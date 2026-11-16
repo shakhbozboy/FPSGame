@@ -26,6 +26,11 @@ public:
 private:
 	TWeakObjectPtr<APlayerController> PC;
 	int32 Team = -1; // -1 auto, 0 A, 1 B
+	// CPU players added when hosting: count per team and skill (EBotSkill as int).
+	int32 BotCount[2] = { 0, 0 };
+	int32 BotSkillIndex = 1;
+	// Index into UFPSMapList::Maps.
+	int32 SelectedMap = 0;
 	TSharedPtr<SEditableTextBox> NameBox;
 	TSharedPtr<SEditableTextBox> IpBox;
 	TSharedPtr<SVerticalBox> ServerList;
@@ -34,6 +39,8 @@ private:
 
 	UFPSBackendSubsystem* Backend() const;
 	FString TravelOptions() const;
+	// Host-only options: the CPU players.
+	FString BotOptions() const;
 	void Close();
 
 	FReply OnRefresh();

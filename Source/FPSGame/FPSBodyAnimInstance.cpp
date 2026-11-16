@@ -28,6 +28,23 @@ namespace
 		return Len > 0.f ? FMath::Fmod(FMath::Max(Time, 0.f), Len) : 0.f;
 	}
 
+	// Samples one clip; a clip that walks its pelvis forward gets that travel taken out (plays in place).
+	void SampleInPlace(const FFPSAnimSample& S, FPoseContext& Out)
+	{
+		SampleSequence(S.Seq, S.Time, Out);
+		const float Len = S.Seq->GetPlayLength();
+		if (!S.PelvisDrift.IsNearlyZero() && Len > 0.f)
+		{
+			const int32 MeshIndex = Out.Pose.GetBoneContainer().GetPoseBoneIndexForBoneName(TEXT("pelvis"));
+			if (MeshIndex != INDEX_NONE)
+			{
+				const FCompactPoseBoneIndex Pelvis = Out.Pose.GetBoneContainer().MakeCompactPoseIndex(FMeshPoseBoneIndex(MeshIndex));
+				FTransform& P = Out.Pose[Pelvis];
+				P.SetTranslation(P.GetTranslation() - S.PelvisDrift * (S.Time / Len));
+			}
+		}
+	}
+
 	// Weighted blend of several clips into Out. Returns false if nothing was sampled.
 	bool BlendSamples(const TArray<FFPSAnimSample>& Samples, FPoseContext& Out)
 	{
@@ -40,12 +57,12 @@ namespace
 			}
 			if (Total <= 0.f)
 			{
-				SampleSequence(S.Seq, S.Time, Out);
+				SampleInPlace(S, Out);
 				Total = S.Weight;
 				continue;
 			}
 			FPoseContext Pose(Out);
-			SampleSequence(S.Seq, S.Time, Pose);
+			SampleInPlace(S, Pose);
 			Total += S.Weight;
 			const float Alpha = S.Weight / Total;
 			for (FCompactPoseBoneIndex B : Out.Pose.ForEachBoneIndex())
@@ -149,6 +166,20 @@ namespace
 	}
 }
 
+UAnimSequence* UFPSBodyAnimInstance::LoadBodyAnim(const FString& Path) const
+{
+	// A body on another skeleton (Team B's survivalist) uses the same clips converted to it, kept flat in
+	// /Game/Characters/Survivalist/Anims under the same names.
+	const USkeletalMeshComponent* Comp = GetSkelMeshComponent();
+	const USkeleton* Skel = Comp && Comp->GetSkeletalMeshAsset() ? Comp->GetSkeletalMeshAsset()->GetSkeleton() : nullptr;
+	if (Skel && Skel->GetName().Contains(TEXT("Survivalist")))
+	{
+		const FString Name = FPaths::GetExtension(Path);
+		return LoadObject<UAnimSequence>(nullptr, *FString::Printf(TEXT("/Game/Characters/Survivalist/Anims/%s.%s"), *Name, *Name));
+	}
+	return LoadObject<UAnimSequence>(nullptr, *Path);
+}
+
 void UFPSBodyAnimInstance::LoadAnims()
 {
 	static const TCHAR* Base = TEXT("/Game/Characters/Mannequins/Anims/Rifle/");
@@ -178,7 +209,7 @@ void UFPSBodyAnimInstance::LoadAnims()
 	for (const TPair<FName, FString>& P : UnarmedPaths)
 	{
 		const FString Name = FPaths::GetBaseFilename(P.Value);
-		if (UAnimSequence* Seq = LoadObject<UAnimSequence>(nullptr, *FString::Printf(TEXT("%s%s.%s"), UnarmedBase, *P.Value, *Name)))
+		if (UAnimSequence* Seq = LoadBodyAnim(*FString::Printf(TEXT("%s%s.%s"), UnarmedBase, *P.Value, *Name)))
 		{
 			Anims.Add(P.Key, Seq);
 		}
@@ -186,7 +217,55 @@ void UFPSBodyAnimInstance::LoadAnims()
 	for (const TPair<FName, FString>& P : Paths)
 	{
 		const FString Name = FPaths::GetBaseFilename(P.Value);
-		if (UAnimSequence* Seq = LoadObject<UAnimSequence>(nullptr, *FString::Printf(TEXT("%s%s.%s"), Base, *P.Value, *Name)))
+		if (UAnimSequence* Seq = LoadBodyAnim(*FString::Printf(TEXT("%s%s.%s"), Base, *P.Value, *Name)))
+		{
+			Anims.Add(P.Key, Seq);
+		}
+	}
+	// Crouch (Mixamo clips retargeted onto the mannequin): hips and legs only, see Evaluate.
+	static const TCHAR* CrouchBase = TEXT("/Game/Characters/Mannequins/Anims/Crouch/");
+	const TPair<FName, const TCHAR*> CrouchPaths[] = {
+		{ TEXT("C_Idle"), TEXT("RTG_Pistol_Kneeling_Idle") },
+		{ TEXT("C_Fwd"), TEXT("RTG_Crouch_Walking") },
+		{ TEXT("C_Bwd"), TEXT("RTG_Walk_Crouching_Backward") },
+		{ TEXT("C_Right"), TEXT("RTG_Walk_Crouching_Right") },
+	};
+	for (const TPair<FName, const TCHAR*>& P : CrouchPaths)
+	{
+		if (UAnimSequence* Seq = LoadBodyAnim(*FString::Printf(TEXT("%s%s.%s"), CrouchBase, P.Value, P.Value)))
+		{
+			Anims.Add(P.Key, Seq);
+			// How far the pelvis travels across the clip (ground plane only), so it can be played in place.
+			const int32 PelvisIndex = Seq->GetSkeleton() ? Seq->GetSkeleton()->GetReferenceSkeleton().FindBoneIndex(TEXT("pelvis")) : INDEX_NONE;
+			if (PelvisIndex != INDEX_NONE)
+			{
+				FTransform Start, End;
+				Seq->GetBoneTransform(Start, FSkeletonPoseBoneIndex(PelvisIndex), 0.0, false);
+				Seq->GetBoneTransform(End, FSkeletonPoseBoneIndex(PelvisIndex), double(Seq->GetPlayLength()), false);
+				FVector Drift = End.GetTranslation() - Start.GetTranslation();
+				Drift.Z = 0.f;
+				if (Drift.Size() > 10.f)
+				{
+					PelvisDrift.Add(Seq, Drift);
+				}
+				UE_LOG(LogTemp, Warning, TEXT("[ANIM] crouch clip %s len %.2f pelvis drift %s"), P.Value, Seq->GetPlayLength(), *Drift.ToString());
+			}
+		}
+	}
+	// Deaths: named by the side the shot came from (Front = hit from the front, falls backwards).
+	const TPair<FName, FString> DeathPaths[] = {
+		{ TEXT("D_Front1"), TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01.MM_Death_Front_01") },
+		{ TEXT("D_Front2"), TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_02.MM_Death_Front_02") },
+		{ TEXT("D_Front3"), TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_03.MM_Death_Front_03") },
+		{ TEXT("D_Back"), TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Back_01.MM_Death_Back_01") },
+		{ TEXT("D_Left"), TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Left_01.MM_Death_Left_01") },
+		{ TEXT("D_Right"), TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Right_01.MM_Death_Right_01") },
+		{ TEXT("D_Crouch"), TEXT("/Game/Characters/Mannequins/Anims/Crouch/RTG_Crouch_Death.RTG_Crouch_Death") },
+		{ TEXT("D_CrouchFront"), TEXT("/Game/Characters/Mannequins/Anims/Crouch/RTG_Death_Crouching_Headshot_Front.RTG_Death_Crouching_Headshot_Front") },
+	};
+	for (const TPair<FName, FString>& P : DeathPaths)
+	{
+		if (UAnimSequence* Seq = LoadBodyAnim(*P.Value))
 		{
 			Anims.Add(P.Key, Seq);
 		}
@@ -210,6 +289,13 @@ void UFPSBodyAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 	if (Anims.Num() == 0)
 	{
 		LoadAnims();
+	}
+
+	if (DeathAnim)
+	{
+		// Hold the last frame; the character switches to ragdoll before the clip ends.
+		DeathTime = FMath::Min(DeathTime + DeltaSeconds, DeathAnim->GetPlayLength());
+		return;
 	}
 
 	UpdateLocomotion(Char, DeltaSeconds);
@@ -274,6 +360,44 @@ void UFPSBodyAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 	ThrowTime += DeltaSeconds;
 }
 
+float UFPSBodyAnimInstance::PlayDeath(const FVector& ShotDirection, bool bCrouched)
+{
+	if (Anims.Num() == 0)
+	{
+		LoadAnims();
+	}
+	const APawn* Owner = TryGetPawnOwner();
+	// Shot travel in the body's frame: X forward, Y right. A shot from the front travels backwards (X < 0).
+	const FVector Local = Owner ? Owner->GetActorRotation().UnrotateVector(ShotDirection.GetSafeNormal2D()) : FVector(-1.f, 0.f, 0.f);
+	FName Key;
+	if (bCrouched)
+	{
+		Key = Local.X < -0.5f ? FName(TEXT("D_CrouchFront")) : FName(TEXT("D_Crouch"));
+	}
+	else if (FMath::Abs(Local.X) >= FMath::Abs(Local.Y))
+	{
+		if (Local.X > 0.f)
+		{
+			Key = TEXT("D_Back");
+		}
+		else
+		{
+			// Three falls for the most common case; pick by the shot so every machine picks the same one.
+			static const FName Fronts[3] = { TEXT("D_Front1"), TEXT("D_Front2"), TEXT("D_Front3") };
+			Key = Fronts[FMath::Abs(FMath::FloorToInt(ShotDirection.X * 7.f + ShotDirection.Y * 13.f)) % 3];
+		}
+	}
+	else
+	{
+		// Travelling right means the shot came from the left.
+		Key = Local.Y > 0.f ? FName(TEXT("D_Left")) : FName(TEXT("D_Right"));
+	}
+	DeathAnim = Anims.FindRef(Key);
+	DeathTime = 0.f;
+	UE_LOG(LogTemp, Warning, TEXT("[DEATH] %s clip %s (shot local %s, crouched %d)"), *GetNameSafe(Owner), *GetNameSafe(DeathAnim), *Local.ToString(), bCrouched);
+	return DeathAnim ? DeathAnim->GetPlayLength() : 0.f;
+}
+
 void UFPSBodyAnimInstance::UpdateLocomotion(const AFPSCharacter* Char, float DeltaSeconds)
 {
 	// Smoothed local-space velocity: no snapping between directions or speeds.
@@ -299,6 +423,7 @@ void UFPSBodyAnimInstance::UpdateLocomotion(const AFPSCharacter* Char, float Del
 	}
 	if (MoveWeight <= 0.f)
 	{
+		UpdateCrouchLocomotion(Speed, 0.f, MoveWeight, DeltaSeconds);
 		return;
 	}
 
@@ -335,6 +460,53 @@ void UFPSBodyAnimInstance::UpdateLocomotion(const AFPSCharacter* Char, float Del
 	AddDir(TEXT("Walk"), D1, MoveWeight * (1.f - JogAlpha) * DirAlpha);
 	AddDir(TEXT("Jog"), D0, MoveWeight * JogAlpha * (1.f - DirAlpha));
 	AddDir(TEXT("Jog"), D1, MoveWeight * JogAlpha * DirAlpha);
+
+	UpdateCrouchLocomotion(Speed, Angle, MoveWeight, DeltaSeconds);
+}
+
+void UFPSBodyAnimInstance::UpdateCrouchLocomotion(float Speed, float Angle, float MoveWeight, float DeltaSeconds)
+{
+	CrouchSamples.Reset();
+	if (Crouch <= 0.01f)
+	{
+		return;
+	}
+	auto Add = [&](FName Key, float Time, float Weight, bool bReverse = false)
+	{
+		UAnimSequence* Seq = Anims.FindRef(Key);
+		if (!Seq || Weight <= 0.001f)
+		{
+			return;
+		}
+		const float Len = Seq->GetPlayLength();
+		CrouchSamples.Add({ Seq, bReverse ? Len - Time : Time, Weight, PelvisDrift.FindRef(Seq) });
+	};
+	if (UAnimSequence* Idle = Anims.FindRef(TEXT("C_Idle")))
+	{
+		Add(TEXT("C_Idle"), LoopTime(Idle, IdleTime), 1.f - MoveWeight);
+	}
+	if (MoveWeight <= 0.f)
+	{
+		return;
+	}
+	// Four clips, 90 degrees apart: forward, right, back, left (left = the right side-step played backwards).
+	const float Rate = FMath::Clamp(Speed / CrouchClipSpeed, 0.5f, 1.6f);
+	UAnimSequence* Fwd = Anims.FindRef(TEXT("C_Fwd"));
+	CrouchPhase = FMath::Fmod(CrouchPhase + DeltaSeconds * Rate / FMath::Max(Fwd ? Fwd->GetPlayLength() : 1.f, 0.1f), 1.f);
+	const float Slot = FMath::Fmod(Angle + 360.f, 360.f) / 90.f;
+	const int32 D0 = FMath::FloorToInt(Slot) % 4;
+	const int32 D1 = (D0 + 1) % 4;
+	const float DirAlpha = Slot - FMath::FloorToFloat(Slot);
+	auto AddDir = [&](int32 Dir, float Weight)
+	{
+		static const FName Keys[4] = { TEXT("C_Fwd"), TEXT("C_Right"), TEXT("C_Bwd"), TEXT("C_Right") };
+		if (UAnimSequence* Seq = Anims.FindRef(Keys[Dir]))
+		{
+			Add(Keys[Dir], CrouchPhase * Seq->GetPlayLength(), Weight, Dir == 3);
+		}
+	};
+	AddDir(D0, MoveWeight * (1.f - DirAlpha));
+	AddDir(D1, MoveWeight * DirAlpha);
 }
 
 void UFPSBodyAnimInstance::UpdateAir(const AFPSCharacter* Char, float DeltaSeconds)
@@ -448,7 +620,10 @@ void FFPSBodyAnimProxy::PreUpdate(UAnimInstance* InAnimInstance, float DeltaSeco
 	FireTime = I->FireTime;
 	const float FireLength = Fire ? Fire->GetPlayLength() : 0.f;
 	FireWeight = FireLength > 0.f ? FMath::Clamp((FireLength - I->FireTime) / 0.15f, 0.f, 1.f) : 0.f;
-	Crouch = I->Crouch * I->CrouchDepth;
+	Crouch = I->Crouch;
+	CrouchLoco = I->CrouchSamples;
+	Death = I->DeathAnim;
+	DeathTime = I->DeathTime;
 	Reload = I->ReloadAnim;
 	ReloadTime = I->ReloadTime;
 	const float ReloadLength = Reload ? Reload->GetPlayLength() : 0.f;
@@ -471,10 +646,59 @@ void FFPSBodyAnimProxy::PreUpdate(UAnimInstance* InAnimInstance, float DeltaSeco
 
 bool FFPSBodyAnimProxy::Evaluate(FPoseContext& Output)
 {
+	if (Death)
+	{
+		SampleSequence(Death, DeathTime, Output);
+		return true;
+	}
 	if (!BlendSamples(Loco, Output))
 	{
 		Output.ResetToRefPose();
 		return true;
+	}
+
+	// Crouch: hips and legs from the crouch clips; the upper body keeps its standing pose (rifle hold,
+	// aim), set back on top of the lowered hips with a slight forward lean.
+	if (Crouch > 0.01f && CrouchLoco.Num() > 0)
+	{
+		FPoseContext CrouchPose(Output);
+		const FBoneContainer& CBones = Output.Pose.GetBoneContainer();
+		const FCompactPoseBoneIndex CPelvis = FindBone(CBones, TEXT("pelvis"));
+		const FCompactPoseBoneIndex CSpine = FindBone(CBones, TEXT("spine_01"));
+		if (BlendSamples(CrouchLoco, CrouchPose) && CPelvis.IsValid() && CSpine.IsValid() && CBones.GetParentBoneIndex(CSpine) == CPelvis)
+		{
+			auto ToComponent = [&](FCompactPoseBoneIndex Bone)
+			{
+				FTransform CS = Output.Pose[Bone];
+				for (FCompactPoseBoneIndex P = CBones.GetParentBoneIndex(Bone); P.IsValid(); P = CBones.GetParentBoneIndex(P))
+				{
+					CS = CS * Output.Pose[P];
+				}
+				return CS;
+			};
+			const FQuat StandingSpineRot = ToComponent(CSpine).GetRotation();
+
+			TArray<bool> Upper;
+			Upper.SetNumZeroed(Output.Pose.GetNumBones());
+			for (FCompactPoseBoneIndex B : Output.Pose.ForEachBoneIndex())
+			{
+				const FCompactPoseBoneIndex Parent = CBones.GetParentBoneIndex(B);
+				Upper[B.GetInt()] = B == CSpine || (Parent.IsValid() && Upper[Parent.GetInt()]);
+			}
+			for (FCompactPoseBoneIndex B : Output.Pose.ForEachBoneIndex())
+			{
+				if (!Upper[B.GetInt()])
+				{
+					Output.Pose[B].BlendWith(CrouchPose.Pose[B], Crouch);
+				}
+			}
+			// Mesh space: X is sideways, so leaning forward is a turn about X.
+			const FTransform PelvisCS = ToComponent(CPelvis);
+			const FQuat Lean(FVector::XAxisVector, FMath::DegreesToRadians(10.f * Crouch));
+			FTransform SpineCS = Output.Pose[CSpine] * PelvisCS;
+			SpineCS.SetRotation(Lean * StandingSpineRot);
+			Output.Pose[CSpine] = SpineCS.GetRelativeTransform(PelvisCS);
+		}
 	}
 
 	// Air pose over the locomotion.
@@ -575,73 +799,6 @@ bool FFPSBodyAnimProxy::Evaluate(FPoseContext& Output)
 		Output.Pose[Chest] = ChestCS.GetRelativeTransform(KickCS[ChestParent.GetInt()]);
 	}
 
-	// Crouch: drop the hips, then bend each leg with two-bone IK so the feet stay where the clip put them.
-	const FCompactPoseBoneIndex Pelvis = FindBone(Bones, TEXT("pelvis"));
-	const TCHAR* LegBones[2][3] = { { TEXT("thigh_l"), TEXT("calf_l"), TEXT("foot_l") }, { TEXT("thigh_r"), TEXT("calf_r"), TEXT("foot_r") } };
-	if (Crouch > 0.1f && Pelvis.IsValid())
-	{
-		TArray<FTransform> CS;
-		CS.SetNum(NumBones);
-		auto BuildComponentSpace = [&]()
-		{
-			for (FCompactPoseBoneIndex B : Output.Pose.ForEachBoneIndex())
-			{
-				const FCompactPoseBoneIndex Parent = Bones.GetParentBoneIndex(B);
-				CS[B.GetInt()] = Parent.IsValid() ? Output.Pose[B] * CS[Parent.GetInt()] : Output.Pose[B];
-			}
-		};
-		BuildComponentSpace();
-
-		FTransform FootTargets[2];
-		FCompactPoseBoneIndex Leg[2][3];
-		bool bLegsValid = true;
-		for (int32 Side = 0; Side < 2; ++Side)
-		{
-			for (int32 j = 0; j < 3; ++j)
-			{
-				Leg[Side][j] = FindBone(Bones, LegBones[Side][j]);
-				bLegsValid &= Leg[Side][j].IsValid();
-			}
-			if (bLegsValid)
-			{
-				FootTargets[Side] = CS[Leg[Side][2].GetInt()];
-			}
-		}
-		if (bLegsValid)
-		{
-			// Mesh space: +Z up, +Y is the way the character faces.
-			FTransform NewPelvis = CS[Pelvis.GetInt()];
-			NewPelvis.AddToTranslation(FVector(0.f, -0.2f * Crouch, -Crouch));
-			const FCompactPoseBoneIndex PelvisParent = Bones.GetParentBoneIndex(Pelvis);
-			Output.Pose[Pelvis] = PelvisParent.IsValid() ? NewPelvis.GetRelativeTransform(CS[PelvisParent.GetInt()]) : NewPelvis;
-			BuildComponentSpace();
-
-			// Lean the upper body forward over the bent knees.
-			const FCompactPoseBoneIndex LeanBone = FindBone(Bones, TEXT("spine_01"));
-			if (LeanBone.IsValid())
-			{
-				const float LeanDeg = 12.f * FMath::Clamp(Crouch / 40.f, 0.f, 1.f);
-				FTransform LeanCS = CS[LeanBone.GetInt()];
-				LeanCS.SetRotation(FQuat(FVector::XAxisVector, FMath::DegreesToRadians(LeanDeg)) * LeanCS.GetRotation());
-				const FCompactPoseBoneIndex LeanParent = Bones.GetParentBoneIndex(LeanBone);
-				Output.Pose[LeanBone] = LeanCS.GetRelativeTransform(CS[LeanParent.GetInt()]);
-				BuildComponentSpace();
-			}
-
-			for (int32 Side = 0; Side < 2; ++Side)
-			{
-				const FCompactPoseBoneIndex Thigh = Leg[Side][0], Calf = Leg[Side][1], Foot = Leg[Side][2];
-				FTransform T = CS[Thigh.GetInt()], C = CS[Calf.GetInt()], F = CS[Foot.GetInt()];
-				const FVector KneeTarget = C.GetLocation() + FVector(0.f, 80.f, 0.f);
-				AnimationCore::SolveTwoBoneIK(T, C, F, KneeTarget, FootTargets[Side].GetLocation(), false, 1.0, 1.0);
-				F.SetRotation(FootTargets[Side].GetRotation());
-				const FCompactPoseBoneIndex ThighParent = Bones.GetParentBoneIndex(Thigh);
-				Output.Pose[Thigh] = T.GetRelativeTransform(CS[ThighParent.GetInt()]);
-				Output.Pose[Calf] = C.GetRelativeTransform(T);
-				Output.Pose[Foot] = F.GetRelativeTransform(C);
-			}
-		}
-	}
 	// Grenade throw / knife slash on the right arm: twist the chest, then place the hand with two-bone IK.
 	const FArmKey* ArmKeys = nullptr;
 	int32 ArmNum = 0;

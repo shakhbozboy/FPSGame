@@ -1,5 +1,6 @@
 // Knife half of AFPSCharacter: first-person montages (owner), RPCs, third-person attack and impact FX for everyone.
 #include "FPSCharacter.h"
+#include "FPSLocalView.h"
 #include "FPSWeapon.h"
 #include "FPSKnifeData.h"
 #include "FPSBloodFX.h"
@@ -50,7 +51,7 @@ void AFPSCharacter::OnKnifeDraw(AFPSWeapon* Weapon, UAnimMontage* Montage)
 	}
 	if (USoundBase* Sound = Weapon->GetKnifeData()->DrawSound)
 	{
-		UGameplayStatics::PlaySound2D(this, Sound);
+		FPSPlayOwnerSound2D(this, Sound);
 	}
 }
 
@@ -106,7 +107,7 @@ void AFPSCharacter::OnKnifeAttackStarted(AFPSWeapon* Weapon, EKnifeAttack Attack
 	}
 	if (D->WhooshSound)
 	{
-		UGameplayStatics::PlaySound2D(this, D->WhooshSound);
+		FPSPlayOwnerSound2D(this, D->WhooshSound);
 	}
 	AddViewPunch(Tuning.SwingKick);
 	if (Tuning.LungeImpulse > 0.f && GetCharacterMovement()->IsMovingOnGround())
@@ -151,7 +152,7 @@ void AFPSCharacter::Server_KnifeInspect_Implementation(bool bStart)
 
 void AFPSCharacter::Multicast_PlayKnifeAttack_Implementation(EKnifeAttack AttackType)
 {
-	if (IsLocallyControlled())
+	if (FPSIsLocalHuman(this))
 	{
 		return; // The owner already played the first-person version.
 	}
@@ -189,7 +190,7 @@ void AFPSCharacter::Multicast_PlayKnifeAttack_Implementation(EKnifeAttack Attack
 
 void AFPSCharacter::Multicast_KnifeInspect_Implementation(bool bStart)
 {
-	if (IsLocallyControlled())
+	if (FPSIsLocalHuman(this))
 	{
 		return;
 	}

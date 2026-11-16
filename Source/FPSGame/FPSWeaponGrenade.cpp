@@ -1,5 +1,6 @@
 // Grenade half of AFPSWeapon: equip/pin-pull/hold/throw state machine (owner), server-authoritative release.
 #include "FPSWeapon.h"
+#include "FPSLocalView.h"
 #include "FPSCharacter.h"
 #include "FPSGrenade.h"
 #include "FPSGrenadeData.h"
@@ -307,7 +308,7 @@ void AFPSWeapon::OnPinPulledEvent()
 	SetPinVisible(false);
 	if (USoundBase* Sound = GetGrenadeData()->PinPullSound)
 	{
-		UGameplayStatics::PlaySound2D(this, Sound);
+		FPSPlayOwnerSound2D(this, Sound);
 	}
 }
 
@@ -324,7 +325,7 @@ void AFPSWeapon::StartThrow()
 	SetGrenadeState(EGrenadeState::Throwing);
 	if (USoundBase* Sound = D->SpoonSound)
 	{
-		UGameplayStatics::PlaySound2D(this, Sound);
+		FPSPlayOwnerSound2D(this, Sound);
 	}
 	if (AFPSCharacter* Char = Cast<AFPSCharacter>(GetOwner()))
 	{
@@ -370,7 +371,7 @@ void AFPSWeapon::OnReleaseEvent()
 	LastFireTime = GetWorld()->TimeSeconds;
 	if (USoundBase* Sound = D->ThrowSound)
 	{
-		UGameplayStatics::PlaySound2D(this, Sound);
+		FPSPlayOwnerSound2D(this, Sound);
 	}
 	if (AFPSCharacter* Char = Cast<AFPSCharacter>(GetOwner()))
 	{

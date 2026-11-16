@@ -15,11 +15,13 @@ struct FFPSAnimSample
 	const UAnimSequence* Seq = nullptr;
 	float Time = 0.f;
 	float Weight = 0.f;
+	// Pelvis travel over the whole clip (a clip recorded walking forward); removed so it plays in place.
+	FVector PelvisDrift = FVector::ZeroVector;
 };
 
 // Evaluates the body pose on the animation thread: 8-way walk/jog blend (phase-synced) with idle,
 // jump start/apex/fall in the air, a landing dip, upper-body layers (fire, reload, knife, throw),
-// recoil kick and a procedural crouch (hips down, feet kept planted).
+// recoil kick, and crouch clips (Mixamo, retargeted) on the hips and legs under the standing upper body.
 USTRUCT()
 struct FFPSBodyAnimProxy : public FAnimInstanceProxy
 {
@@ -48,6 +50,7 @@ struct FFPSBodyAnimProxy : public FAnimInstanceProxy
 	bool bIsInspecting = false;
 
 	TArray<FFPSAnimSample> Loco;
+	TArray<FFPSAnimSample> CrouchLoco;
 	TArray<FFPSAnimSample> Air;
 	float AirWeight = 0.f;
 	float HoldWeight = 0.f;
@@ -72,6 +75,8 @@ struct FFPSBodyAnimProxy : public FAnimInstanceProxy
 	float FireTime = 0.f;
 	float FireWeight = 0.f;
 	float Crouch = 0.f;
+	const UAnimSequence* Death = nullptr;
+	float DeathTime = 0.f;
 	int32 HeldKind = 0; // 0 gun, 1 knife, 2 grenade
 };
 
@@ -83,8 +88,12 @@ class FPSGAME_API UFPSBodyAnimInstance : public UAnimInstance
 public:
 	virtual void NativeUpdateAnimation(float DeltaSeconds) override;
 
-	// How far the hips drop when fully crouched (cm).
-	float CrouchDepth = 50.f;
+	// Plays a death clip on the whole body, picked from the way the killing shot travelled (world space)
+	// and whether the player was crouched. Returns the clip length, or 0 if there is none (ragdoll at once).
+	float PlayDeath(const FVector& ShotDirection, bool bCrouched);
+
+	// Crouch walk clip speed (cm/s) at play rate 1; faster or slower movement scales the playback.
+	float CrouchClipSpeed = 120.f;
 
 	// Montage slot evaluated natively (no Anim Blueprint): upper body from spine_01, so the legs keep running.
 	UPROPERTY(EditDefaultsOnly, Category = "Montage")
@@ -115,8 +124,10 @@ protected:
 
 private:
 	void LoadAnims();
+	UAnimSequence* LoadBodyAnim(const FString& Path) const;
 	void UpdateLocomotion(const class AFPSCharacter* Char, float DeltaSeconds);
 	void UpdateAir(const class AFPSCharacter* Char, float DeltaSeconds);
+	void UpdateCrouchLocomotion(float Speed, float Angle, float MoveWeight, float DeltaSeconds);
 
 	UPROPERTY(Transient)
 	TMap<FName, TObjectPtr<UAnimSequence>> Anims;
@@ -135,8 +146,11 @@ private:
 
 	// Locomotion.
 	TArray<FFPSAnimSample> LocoSamples;
+	TArray<FFPSAnimSample> CrouchSamples;
+	TMap<const UAnimSequence*, FVector> PelvisDrift;
 	FVector SmoothVelocity = FVector::ZeroVector; // local space, smoothed
 	float LocoPhase = 0.f;                         // 0..1, shared by every walk/jog clip
+	float CrouchPhase = 0.f;                       // 0..1, shared by the crouch walk clips
 	float IdleTime = 0.f;
 
 	// Air: current clip cross-fading from the previous one.
@@ -152,6 +166,8 @@ private:
 	float LandTime = 100.f;
 
 	float Crouch = 0.f;
+	const UAnimSequence* DeathAnim = nullptr;
+	float DeathTime = 0.f;
 	float DebugLogTimer = 0.f;
 	int32 HeldKind = 0;
 	float HoldWeight = 0.f;

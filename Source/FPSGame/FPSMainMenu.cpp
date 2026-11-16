@@ -1,5 +1,8 @@
 #include "FPSMainMenu.h"
 #include "FPSBackendSubsystem.h"
+#include "FPSBotSettings.h"
+#include "FPSMapList.h"
+#include "Misc/Paths.h"
 #include "Engine/GameInstance.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Engine.h"
@@ -102,6 +105,11 @@ FString SFPSMainMenu::TravelOptions() const
 	return Options;
 }
 
+FString SFPSMainMenu::BotOptions() const
+{
+	return FString::Printf(TEXT("?BotsA=%d?BotsB=%d?BotSkill=%d"), BotCount[0], BotCount[1], BotSkillIndex);
+}
+
 void SFPSMainMenu::Construct(const FArguments& InArgs)
 {
 	PC = InArgs._OwnerPC;
@@ -129,6 +137,70 @@ void SFPSMainMenu::Construct(const FArguments& InArgs)
 			[
 				SNew(STextBlock).Text(Label).Font(Font(14, true))
 				.ColorAndOpacity_Lambda([this, Value]() { return FSlateColor(Team == Value ? FLinearColor::White : FLinearColor(0.75f, 0.75f, 0.75f)); })
+			];
+	};
+
+	const int32 MaxBots = GetDefault<UFPSBotSettings>()->MaxPerTeam;
+	// "Team A  [-] 2 [+]": number of bots on one team.
+	auto BotCounter = [this, MaxBots](int32 TeamIndex, const FText& Label, FLinearColor Color)
+	{
+		auto Step = [this, TeamIndex, MaxBots](int32 Delta)
+		{
+			return SNew(SButton)
+				.HAlign(HAlign_Center)
+				.ContentPadding(FMargin(10.f, 4.f))
+				.IsEnabled_Lambda([this, TeamIndex, MaxBots, Delta]() { return Delta < 0 ? BotCount[TeamIndex] > 0 : BotCount[TeamIndex] < MaxBots; })
+				.OnClicked_Lambda([this, TeamIndex, MaxBots, Delta]() { BotCount[TeamIndex] = FMath::Clamp(BotCount[TeamIndex] + Delta, 0, MaxBots); return FReply::Handled(); })
+				[
+					SNew(STextBlock).Text(FText::FromString(Delta < 0 ? TEXT("-") : TEXT("+"))).Font(Font(14, true))
+				];
+		};
+		return SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)
+			[
+				SNew(STextBlock).Text(Label).Font(Font(13, true)).ColorAndOpacity(Color)
+			]
+			+ SHorizontalBox::Slot().AutoWidth()[ Step(-1) ]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(10, 0)
+			[
+				SNew(SBox).WidthOverride(18.f).HAlign(HAlign_Center)
+				[
+					SNew(STextBlock).Text_Lambda([this, TeamIndex]() { return FText::AsNumber(BotCount[TeamIndex]); }).Font(Font(14, true))
+				]
+			]
+			+ SHorizontalBox::Slot().AutoWidth()[ Step(+1) ];
+	};
+	// One button per map in the config list; the highlighted one is what Host opens.
+	const TArray<FFPSMapEntry>& MapEntries = GetDefault<UFPSMapList>()->Maps;
+	TSharedRef<SHorizontalBox> MapButtons = SNew(SHorizontalBox);
+	for (int32 i = 0; i < MapEntries.Num(); ++i)
+	{
+		MapButtons->AddSlot().FillWidth(1.f).Padding(i == 0 ? 0.f : 4.f, 0.f, i == MapEntries.Num() - 1 ? 0.f : 4.f, 0.f)
+		[
+			SNew(SButton)
+			.HAlign(HAlign_Center)
+			.VAlign(VAlign_Center)
+			.ContentPadding(FMargin(8.f, 6.f))
+			.ButtonColorAndOpacity_Lambda([this, i]() { return SelectedMap == i ? FLinearColor(0.2f, 0.55f, 0.85f) : FLinearColor(0.18f, 0.18f, 0.2f); })
+			.OnClicked_Lambda([this, i]() { SelectedMap = i; return FReply::Handled(); })
+			[
+				SNew(STextBlock).Text(FText::FromString(MapEntries[i].Name.IsEmpty() ? FPaths::GetBaseFilename(MapEntries[i].Path) : MapEntries[i].Name)).Font(Font(12, true))
+				.ColorAndOpacity_Lambda([this, i]() { return FSlateColor(SelectedMap == i ? FLinearColor::White : FLinearColor(0.75f, 0.75f, 0.75f)); })
+			]
+		];
+	}
+
+	auto SkillButton = [this](int32 Value, const FText& Label)
+	{
+		return SNew(SButton)
+			.HAlign(HAlign_Center)
+			.VAlign(VAlign_Center)
+			.ContentPadding(FMargin(8.f, 6.f))
+			.ButtonColorAndOpacity_Lambda([this, Value]() { return BotSkillIndex == Value ? FLinearColor(0.85f, 0.6f, 0.15f) : FLinearColor(0.18f, 0.18f, 0.2f); })
+			.OnClicked_Lambda([this, Value]() { BotSkillIndex = Value; return FReply::Handled(); })
+			[
+				SNew(STextBlock).Text(Label).Font(Font(12, true))
+				.ColorAndOpacity_Lambda([this, Value]() { return FSlateColor(BotSkillIndex == Value ? FLinearColor::White : FLinearColor(0.75f, 0.75f, 0.75f)); })
 			];
 	};
 
@@ -181,6 +253,47 @@ void SFPSMainMenu::Construct(const FArguments& InArgs)
 						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0, 0, 6, 0)[ TeamButton(0, FText::FromString(TEXT("Team A")), TeamAColor) ]
 						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6, 0)[ TeamButton(1, FText::FromString(TEXT("Team B")), TeamBColor) ]
 						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6, 0, 0, 0)[ TeamButton(-1, FText::FromString(TEXT("Auto")), FLinearColor(0.35f, 0.65f, 0.35f)) ]
+					]
+					// Map (used when hosting)
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 12)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+						[
+							SNew(SBox).WidthOverride(90.f)
+							[
+								SNew(STextBlock).Text(FText::FromString(TEXT("Map"))).Font(Font(14))
+								.ToolTipText(FText::FromString(TEXT("The map your game runs on when you host")))
+							]
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f)[ MapButtons ]
+					]
+					// CPU players (used when hosting)
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+						[
+							SNew(SBox).WidthOverride(90.f)
+							[
+								SNew(STextBlock).Text(FText::FromString(TEXT("CPU players"))).Font(Font(14))
+								.ToolTipText(FText::FromString(TEXT("Bots added to each team when you host")))
+							]
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f)[ BotCounter(0, FText::FromString(TEXT("Team A")), TeamAColor) ]
+						+ SHorizontalBox::Slot().FillWidth(1.f)[ BotCounter(1, FText::FromString(TEXT("Team B")), TeamBColor) ]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 18)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+						[
+							SNew(SBox).WidthOverride(90.f)[ SNew(STextBlock).Text(FText::FromString(TEXT("Bot skill"))).Font(Font(14)) ]
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0, 0, 4, 0)[ SkillButton(0, FText::FromString(TEXT("Easy"))) ]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(4, 0)[ SkillButton(1, FText::FromString(TEXT("Medium"))) ]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(4, 0)[ SkillButton(2, FText::FromString(TEXT("Hard"))) ]
+						+ SHorizontalBox::Slot().FillWidth(1.f).Padding(4, 0, 0, 0)[ SkillButton(3, FText::FromString(TEXT("Expert"))) ]
 					]
 					// Servers
 					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
@@ -399,10 +512,12 @@ void SFPSMainMenu::StartListenServer()
 	{
 		return;
 	}
-	const FString Options = TEXT("listen") + TravelOptions();
-	UE_LOG(LogTemp, Warning, TEXT("[MENU] host TestMap ?%s"), *Options);
+	const FString Options = TEXT("listen") + TravelOptions() + BotOptions();
+	const TArray<FFPSMapEntry>& MapEntries = GetDefault<UFPSMapList>()->Maps;
+	const FString MapPath = MapEntries.IsValidIndex(SelectedMap) ? MapEntries[SelectedMap].Path : FString(TEXT("/Game/Maps/TestMap"));
+	UE_LOG(LogTemp, Warning, TEXT("[MENU] host %s ?%s"), *MapPath, *Options);
 	Close();
-	UGameplayStatics::OpenLevel(P, FName(TEXT("/Game/Maps/TestMap")), true, Options);
+	UGameplayStatics::OpenLevel(P, FName(*MapPath), true, Options);
 }
 
 FReply SFPSMainMenu::OnJoinIp()

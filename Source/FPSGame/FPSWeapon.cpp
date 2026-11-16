@@ -1,10 +1,12 @@
 #include "FPSWeapon.h"
+#include "FPSLocalView.h"
 #include "FPSCharacter.h"
 #include "GameFramework/Character.h"
 #include "FPSGrenade.h"
 #include "FPSSound.h"
 #include "FPSBloodFX.h"
 #include "FPSTracerFX.h"
+#include "FPSImpactFX.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
@@ -217,7 +219,7 @@ void AFPSWeapon::StartReload()
 
 	if (ReloadSound)
 	{
-		UGameplayStatics::PlaySound2D(this, ReloadSound);
+		FPSPlayOwnerSound2D(this, ReloadSound);
 	}
 
 	GetWorldTimerManager().SetTimer(TimerHandle_Reload, this, &AFPSWeapon::FinishReload, ReloadTime, false);
@@ -328,7 +330,7 @@ void AFPSWeapon::Fire()
 			UE_LOG(LogTemp, Warning, TEXT("[SNIPER] empty click"));
 			if (EmptySound)
 			{
-				UGameplayStatics::PlaySound2D(this, EmptySound);
+				FPSPlayOwnerSound2D(this, EmptySound);
 			}
 			return;
 		}
@@ -368,6 +370,8 @@ void AFPSWeapon::Fire()
 	}
 	// The host applies damage directly; a client shows its own effects and asks the server to apply the hits.
 	const bool bServer = OwnerCharacter->HasAuthority();
+	// Only a human draws their own tracer here; everyone else (incl. the host for bots) gets it from MulticastShotFX.
+	const bool bLocalTracer = FPSIsLocalHuman(OwnerCharacter);
 	TArray<FVector> Directions;
 	TArray<FVector> Impacts;
 	for (int32 Pellet = 0; Pellet < PelletsPerShot; ++Pellet)
@@ -384,7 +388,7 @@ void AFPSWeapon::Fire()
 			ShotDirection = (ShotDirection * FMath::Cos(Radius) + Offset * FMath::Sin(Radius)).GetSafeNormal();
 		}
 		Directions.Add(ShotDirection);
-		Impacts.Add(FireTrace(EyeLocation, ShotDirection, OwnerController, Pellet == 0, bServer));
+		Impacts.Add(FireTrace(EyeLocation, ShotDirection, OwnerController, bLocalTracer && Pellet == 0, bServer));
 	}
 	const int32 Slot = OwnerCharacter->GetWeaponSlot(this);
 	if (bServer)
@@ -403,11 +407,11 @@ void AFPSWeapon::Fire()
 
 	if (FireSound)
 	{
-		UGameplayStatics::PlaySound2D(this, FireSound, 1.f, FireSoundPitch * FMath::FRandRange(0.95f, 1.05f));
+		FPSPlayOwnerSound2D(this, FireSound, 1.f, FireSoundPitch * FMath::FRandRange(0.95f, 1.05f));
 	}
 	if (FireEchoSound)
 	{
-		UGameplayStatics::PlaySound2D(this, FireEchoSound);
+		FPSPlayOwnerSound2D(this, FireEchoSound);
 	}
 
 	const FVector2D Kick = (PatternOffset - PreviousOffset) * ViewPunchScale;
@@ -464,7 +468,7 @@ FVector AFPSWeapon::FireTrace(const FVector& EyeLocation, const FVector& ShotDir
 		if (Cast<AFPSCharacter>(Hit.GetActor()))
 		{
 			const APawn* Shooter = Cast<APawn>(GetOwner());
-			if (Shooter && Shooter->IsLocallyControlled())
+			if (FPSIsLocalHuman(Shooter))
 			{
 				AFPSBloodFX::SpawnBloodHit(GetWorld(), Hit, ShotDirection);
 			}
@@ -619,6 +623,7 @@ void AFPSWeapon::PlayRemoteShotFX(const FVector& FromLocation, const FVector& Mu
 		// Find the surface again locally so the bullet hole lands on it.
 		const FVector Direction = (Impact - FromLocation).GetSafeNormal();
 		FCollisionQueryParams Params(SCENE_QUERY_STAT(RemoteShot), false, GetOwner());
+		Params.bReturnPhysicalMaterial = true;
 		FHitResult Hit;
 		if (!GetWorld()->LineTraceSingleByChannel(Hit, Impact - Direction * 20.f, Impact + Direction * 20.f, ECC_Visibility, Params))
 		{
@@ -637,6 +642,8 @@ void AFPSWeapon::PlayRemoteShotFX(const FVector& FromLocation, const FVector& Mu
 
 void AFPSWeapon::SpawnBulletDecal(const FHitResult& Hit, const FVector& Normal)
 {
+	// Every bullet hole also gets its surface sound (and sparks on metal).
+	AFPSImpactFX::Play(GetWorld(), Hit, TracerMesh->GetStaticMesh(), TracerMaterial);
 	if (!BulletHoleDecal || !Hit.GetComponent())
 	{
 		return;
@@ -686,7 +693,7 @@ bool AFPSWeapon::ApplyBulletHit(const FHitResult& Hit, const FVector& ShotDirect
 		}
 		if (bHeadHit && HeadshotSound && Cast<APawn>(GetOwner()) && Cast<APawn>(GetOwner())->IsLocallyControlled())
 		{
-			UGameplayStatics::PlaySound2D(this, HeadshotSound);
+			FPSPlayOwnerSound2D(this, HeadshotSound);
 		}
 	}
 	if (HitComponent && HitComponent->IsSimulatingPhysics())
@@ -715,7 +722,7 @@ void AFPSWeapon::PlayScopeSound(bool bZoomIn)
 {
 	if (USoundBase* Sound = bZoomIn ? ScopeInSound.Get() : ScopeOutSound.Get())
 	{
-		UGameplayStatics::PlaySound2D(this, Sound);
+		FPSPlayOwnerSound2D(this, Sound);
 	}
 }
 
@@ -749,7 +756,7 @@ void AFPSWeapon::TickBolt()
 		USoundBase* Sound = BoltEventIndex == 0 ? BoltUpSound.Get() : BoltEventIndex == 1 ? BoltBackSound.Get() : BoltEventIndex == 2 ? BoltForwardSound.Get() : nullptr;
 		if (Sound)
 		{
-			UGameplayStatics::PlaySound2D(this, Sound);
+			FPSPlayOwnerSound2D(this, Sound);
 		}
 		if (BoltEventIndex == 1)
 		{

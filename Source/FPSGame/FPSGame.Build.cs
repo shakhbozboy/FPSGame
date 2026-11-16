@@ -9,7 +9,7 @@ public class FPSGame : ModuleRules
 		PublicDependencyModuleNames.AddRange(new string[] { "Sockets",
 			"Core",
 			"CoreUObject",
-			"Engine", "AIModule", "PhysicsCore", "HTTP", "Json",
+			"Engine", "AIModule", "NavigationSystem", "GameplayTasks", "PhysicsCore", "HTTP", "Json",
 			"InputCore",
 			"EnhancedInput",
 			"AnimationCore",

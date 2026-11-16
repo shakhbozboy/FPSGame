@@ -116,6 +116,30 @@ public:
 	UFUNCTION(Exec)
 	void Inspect();
 
+	// Esc: open or close the in-game menu.
+	void TogglePauseMenu();
+
+	// Tab held: scoreboard on the HUD.
+	void ShowScoreboard() { SetScoreboardVisible(true); }
+	void HideScoreboard() { SetScoreboardVisible(false); }
+	void SetScoreboardVisible(bool bVisible);
+
+	// --- Bot control (AFPSBotController). Same code paths as the player's buttons, so bots use every weapon
+	// (guns, scope, knife slash/stab, grenade pin-pull and throw) exactly like players do.
+	void BotPressPrimary(bool bDown);
+	void BotPressSecondary(bool bDown);
+	void BotEquipSlot(int32 Slot) { EquipSlot(Slot); }
+	void BotReload() { Reload(); }
+	// Walking is silent (no footsteps), like holding Shift.
+	void BotSetWalking(bool bWalk) { bIsWalking = bWalk; }
+	int32 GetNumWeapons() const { return Weapons.Num(); }
+	AFPSWeapon* GetWeaponInSlot(int32 Slot) const { return Weapons.IsValidIndex(Slot) ? Weapons[Slot].Get() : nullptr; }
+	int32 GetCurrentSlot() const { return CurrentSlot; }
+	// Where this character looks from (the camera), used for sight lines and aiming.
+	FVector GetEyeLocation() const;
+	// Point to aim at on this character: head or chest.
+	FVector GetAimPoint(bool bHead) const;
+
 	// --- Grenade. The owner predicts the first-person side; the server runs the release and spawns the projectile.
 	UFUNCTION(Server, Reliable)
 	void Server_GrenadePinPull(int32 InSlot);
@@ -398,6 +422,9 @@ protected:
 	void UpdateFootsteps(float DeltaSeconds);
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<USoundBase>> FootstepSounds;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<USoundBase>> MetalFootstepSounds;
 	float StepDistance = 0.f;
 	int32 LastStepIndex = -1;
 
@@ -479,6 +506,10 @@ protected:
 	// Visible arms: a posable copy of the animated FirstPersonMesh so the left hand can be IK'd onto the weapon.
 	UPROPERTY(VisibleAnywhere, Category = "Mesh")
 	TObjectPtr<UPoseableMeshComponent> ViewmodelArms;
+
+	// First-person sleeves over the survivalist's first-person arms (follows ViewmodelArms' pose).
+	UPROPERTY(Transient)
+	TObjectPtr<USkeletalMeshComponent> ViewmodelSleeves;
 
 	UPROPERTY(EditDefaultsOnly, Category = "Mesh|IK")
 	FName LeftHandIKSocket = TEXT("GripPoint_002");
@@ -598,6 +629,15 @@ protected:
 
 	// Body goes limp and falls, the gun drops, and the owner's view moves out to watch.
 	void StartRagdoll();
+	void StartRagdollPhysics();
+	// Team B wears the survivalist model (own skeleton, converted clips).
+	void TryApplyTeamLook();
+	// Random colour variant per clothing part, the same on every machine for the same player.
+	void ApplyOutfitVariants(const FString& PlayerName);
+	FName GetUpperChestBone() const;
+	FTimerHandle TimerHandle_TeamLook;
+	FTimerHandle TimerHandle_DeathRagdoll;
+	bool bDeathClipPlayed = false;
 	bool bRagdolled = false;
 
 	UFUNCTION()

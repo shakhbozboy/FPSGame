@@ -1,5 +1,6 @@
 // Grenade half of AFPSCharacter: first-person montages (owner), RPCs, and the third-person body other players see.
 #include "FPSCharacter.h"
+#include "FPSLocalView.h"
 #include "FPSWeapon.h"
 #include "FPSGrenadeData.h"
 #include "FPSGrenadeNotifies.h"
@@ -175,7 +176,7 @@ void AFPSCharacter::Server_GrenadeCancel_Implementation(int32 InSlot, bool bDrop
 
 void AFPSCharacter::Multicast_PlayPinPullMontage_Implementation()
 {
-	if (IsLocallyControlled())
+	if (FPSIsLocalHuman(this))
 	{
 		return;
 	}
@@ -188,7 +189,7 @@ void AFPSCharacter::Multicast_PlayPinPullMontage_Implementation()
 
 void AFPSCharacter::Multicast_PlayThrowMontage_Implementation(EGrenadeThrowMode ThrowMode, bool bLastGrenade)
 {
-	if (IsLocallyControlled())
+	if (FPSIsLocalHuman(this))
 	{
 		return;
 	}
@@ -237,7 +238,7 @@ void AFPSCharacter::HandleGrenadeNotify(EGrenadeNotify Notify, USkeletalMeshComp
 		}
 		return;
 	}
-	if (MeshComp != GetMesh() || IsLocallyControlled())
+	if (MeshComp != GetMesh() || FPSIsLocalHuman(this))
 	{
 		return; // The owner never sees their own body's version.
 	}

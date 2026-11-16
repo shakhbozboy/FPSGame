@@ -6,4 +6,12 @@ void AFPSGameState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(AFPSGameState, TeamAScore);
 	DOREPLIFETIME(AFPSGameState, TeamBScore);
+	DOREPLIFETIME(AFPSGameState, TeamARounds);
+	DOREPLIFETIME(AFPSGameState, TeamBRounds);
+	DOREPLIFETIME(AFPSGameState, RoundsToWin);
+	DOREPLIFETIME(AFPSGameState, RoundNumber);
+	DOREPLIFETIME(AFPSGameState, RoundWinner);
+	DOREPLIFETIME(AFPSGameState, MatchWinner);
+	DOREPLIFETIME(AFPSGameState, RoundEndsAt);
+	DOREPLIFETIME(AFPSGameState, NextRoundAt);
 }

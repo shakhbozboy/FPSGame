@@ -1,5 +1,6 @@
 // Knife half of AFPSWeapon: draw / inspect / slash / stab state (owner), server-authoritative hit at the hit frame.
 #include "FPSWeapon.h"
+#include "FPSLocalView.h"
 #include "FPSCharacter.h"
 #include "FPSKnifeData.h"
 #include "FPSGrenadeNotifies.h"
@@ -320,6 +321,7 @@ void AFPSWeapon::ServerKnifeHit()
 	}
 	const UFPSKnifeData* D = GetKnifeData();
 	const FKnifeAttackTuning& Tuning = D->GetTuning(ServerKnifeAttack);
+	FPSNoise::Report(Char, Char->GetActorLocation(), 0.3f, FPSNoise::Knife);
 	FHitResult Hit;
 	if (!KnifeSweep(ServerKnifeAttack, Hit))
 	{

@@ -4,9 +4,11 @@
 #include "FPSPlayerState.h"
 #include "FPSGameState.h"
 #include "FPSBackendSubsystem.h"
+#include "FPSBotController.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerStart.h"
+#include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
@@ -21,6 +23,55 @@ AFPSGameMode::AFPSGameMode()
 	HUDClass = AFPSHUD::StaticClass();
 	PlayerStateClass = AFPSPlayerState::StaticClass();
 	GameStateClass = AFPSGameState::StaticClass();
+	BotControllerClass = AFPSBotController::StaticClass();
+}
+
+void AFPSGameMode::InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage)
+{
+	Super::InitGame(MapName, Options, ErrorMessage);
+	const UFPSBotSettings* Settings = BotSettings ? BotSettings.Get() : GetDefault<UFPSBotSettings>();
+	BotsWanted[0] = FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("BotsA"), 0), 0, Settings->MaxPerTeam);
+	BotsWanted[1] = FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("BotsB"), 0), 0, Settings->MaxPerTeam);
+	BotSkill = (EBotSkill)FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("BotSkill"), (int32)EBotSkill::Medium), 0, (int32)EBotSkill::Expert);
+}
+
+void AFPSGameMode::SpawnBots()
+{
+	if (IsMenuMode() || !BotControllerClass)
+	{
+		return;
+	}
+	const UFPSBotSettings* Settings = BotSettings ? BotSettings.Get() : GetDefault<UFPSBotSettings>();
+	const UEnum* SkillEnum = StaticEnum<EBotSkill>();
+	int32 NameIndex = 0;
+	for (int32 Team = 0; Team < 2; ++Team)
+	{
+		for (int32 i = 0; i < BotsWanted[Team]; ++i)
+		{
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			AFPSBotController* Bot = GetWorld()->SpawnActor<AFPSBotController>(BotControllerClass, Params);
+			if (!Bot)
+			{
+				continue;
+			}
+			Bot->InitBot(BotSkill, Settings);
+			if (AFPSPlayerState* PS = Bot->GetPlayerState<AFPSPlayerState>())
+			{
+				const FString Name = Settings->Names.IsValidIndex(NameIndex) ? Settings->Names[NameIndex] : FString::FromInt(NameIndex + 1);
+				PS->Team = Team;
+				PS->SetPlayerName(FString::Printf(TEXT("Bot %s"), *Name));
+				PS->SetIsABot(true);
+			}
+			++NameIndex;
+			RestartPlayer(Bot);
+		}
+	}
+	if (NameIndex > 0)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[BOT] spawned %d bot(s): team A %d, team B %d, skill %s"), NameIndex, BotsWanted[0], BotsWanted[1],
+			*SkillEnum->GetDisplayNameTextByValue((int64)BotSkill).ToString());
+	}
 }
 
 void AFPSGameMode::StartPlay()
@@ -35,6 +86,8 @@ void AFPSGameMode::StartPlay()
 			Backend->StartHosting(GetWorld());
 		}
 	}
+	SpawnBots();
+	BeginRoundClock();
 }
 
 bool AFPSGameMode::IsHeadlessHost(const UWorld* World)
@@ -45,7 +98,8 @@ bool AFPSGameMode::IsHeadlessHost(const UWorld* World)
 
 bool AFPSGameMode::IsHeadlessHostPlayer(const AController* Controller) const
 {
-	return Controller && Controller->IsLocalController() && IsHeadlessHost(GetWorld());
+	// Only the server's own human slot; bots are local controllers too but must still play.
+	return Controller && Controller->IsPlayerController() && Controller->IsLocalController() && IsHeadlessHost(GetWorld());
 }
 
 void AFPSGameMode::PostLogin(APlayerController* NewPlayer)
@@ -150,16 +204,40 @@ void AFPSGameMode::RestartPlayer(AController* NewPlayer)
 
 	// Each team spawns in a line on its own side of the map's player start, facing the other team.
 	const float Side = PS->Team == 0 ? -1.f : 1.f;
-	const int32 Index = GameState->PlayerArray.IndexOfByKey(PS);
-	const FVector Base = Start->GetActorLocation();
-	FVector Location = Base + FVector(Side * TeamSpawnDistance, ((Index % 4) - 1.5f) * 180.f, 0.f);
+	// Place within the team (not among all players), so bots and players fill rows without overlapping.
+	int32 Index = 0;
+	for (const APlayerState* Other : GameState->PlayerArray)
+	{
+		if (Other == PS)
+		{
+			break;
+		}
+		const AFPSPlayerState* OtherPS = Cast<AFPSPlayerState>(Other);
+		Index += OtherPS && OtherPS->Team == PS->Team ? 1 : 0;
+	}
+	const int32 RowSize = FMath::Max(SpawnRowSize, 1);
+	const float Across = ((Index % RowSize) - (RowSize - 1) * 0.5f) * SpawnSpacing;
+	FVector Location;
+	FRotator Facing(0.f, PS->Team == 0 ? 0.f : 180.f, 0.f);
+	if (const APlayerStart* TeamStart = FindTeamStart(PS->Team))
+	{
+		// Map with team spawns (PlayerStartTag A / B): rows behind the team's start, facing where it faces.
+		const FVector Forward = TeamStart->GetActorForwardVector().GetSafeNormal2D();
+		const FVector Right = FVector::CrossProduct(FVector::UpVector, Forward);
+		Location = TeamStart->GetActorLocation() - Forward * ((Index / RowSize) * SpawnRowGap) + Right * Across;
+		Facing = FRotator(0.f, TeamStart->GetActorRotation().Yaw, 0.f);
+	}
+	else
+	{
+		// Each team spawns in a line on its own side of the map's player start, facing the other team.
+		Location = Start->GetActorLocation() + FVector(Side * (TeamSpawnDistance + (Index / RowSize) * SpawnRowGap), Across, 0.f);
+	}
 	FHitResult Ground;
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(TeamSpawn), false);
 	if (GetWorld()->LineTraceSingleByChannel(Ground, Location + FVector(0.f, 0.f, 600.f), Location - FVector(0.f, 0.f, 2000.f), ECC_Visibility, Params))
 	{
 		Location = Ground.ImpactPoint + FVector(0.f, 0.f, 100.f);
 	}
-	const FRotator Facing(0.f, PS->Team == 0 ? 0.f : 180.f, 0.f);
 	UE_LOG(LogTemp, Warning, TEXT("[NET] spawn %s team %d at %s"), *PS->GetPlayerName(), PS->Team, *Location.ToString());
 	RestartPlayerAtTransform(NewPlayer, FTransform(Facing, Location));
 	if (!NewPlayer->GetPawn())
@@ -167,6 +245,19 @@ void AFPSGameMode::RestartPlayer(AController* NewPlayer)
 		// Spot blocked: fall back to the normal start.
 		Super::RestartPlayer(NewPlayer);
 	}
+}
+
+APlayerStart* AFPSGameMode::FindTeamStart(int32 Team) const
+{
+	const FName Tag = Team == 0 ? FName(TEXT("A")) : FName(TEXT("B"));
+	for (TActorIterator<APlayerStart> It(GetWorld()); It; ++It)
+	{
+		if (It->PlayerStartTag == Tag)
+		{
+			return *It;
+		}
+	}
+	return nullptr;
 }
 
 bool AFPSGameMode::AreTeammates(const AController* A, const AController* B)
@@ -201,19 +292,68 @@ void AFPSGameMode::OnPlayerDied(AController* PlayerController, AController* Kill
 
 	// No individual respawn: dead players wait until one team is wiped out, then everyone respawns.
 	const int32 Wiped = FindWipedTeam();
-	if (Wiped >= 0 && !bRoundEnding)
+	if (Wiped >= 0)
 	{
-		bRoundEnding = true;
-		UE_LOG(LogTemp, Warning, TEXT("[ROUND] round %d over: team %s eliminated, next round in %.0fs"), RoundNumber, Wiped == 0 ? TEXT("A") : TEXT("B"), RoundRestartDelay);
-		FTimerHandle Handle;
-		GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateUObject(this, &AFPSGameMode::StartNextRound), RoundRestartDelay, false);
+		EndRound(1 - Wiped);
 	}
 }
 
-int32 AFPSGameMode::FindWipedTeam() const
+void AFPSGameMode::EndRound(int32 Winner)
 {
-	int32 Members[2] = { 0, 0 };
-	int32 Alive[2] = { 0, 0 };
+	if (bRoundEnding)
+	{
+		return;
+	}
+	bRoundEnding = true;
+	GetWorldTimerManager().ClearTimer(TimerHandle_RoundTime);
+	float Delay = RoundRestartDelay;
+	if (AFPSGameState* GS = GetGameState<AFPSGameState>())
+	{
+		GS->RoundWinner = Winner;
+		if (Winner == 0 || Winner == 1)
+		{
+			int32& Rounds = Winner == 0 ? GS->TeamARounds : GS->TeamBRounds;
+			Rounds++;
+			if (Rounds >= GS->RoundsToWin)
+			{
+				GS->MatchWinner = Winner;
+				Delay = MatchRestartDelay;
+			}
+		}
+		GS->NextRoundAt = GS->GetServerWorldTimeSeconds() + Delay;
+		UE_LOG(LogTemp, Warning, TEXT("[ROUND] round %d over: winner %d, rounds A %d - B %d%s, next in %.0fs"), GS->RoundNumber, Winner,
+			GS->TeamARounds, GS->TeamBRounds, GS->MatchWinner >= 0 ? TEXT(" (match won)") : TEXT(""), Delay);
+	}
+	FTimerHandle Handle;
+	GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateUObject(this, &AFPSGameMode::StartNextRound), Delay, false);
+}
+
+void AFPSGameMode::OnRoundTimeUp()
+{
+	int32 Members[2], Alive[2];
+	CountTeams(Members, Alive);
+	EndRound(Alive[0] > Alive[1] ? 0 : Alive[1] > Alive[0] ? 1 : 2);
+}
+
+void AFPSGameMode::BeginRoundClock()
+{
+	if (IsMenuMode())
+	{
+		return;
+	}
+	if (AFPSGameState* GS = GetGameState<AFPSGameState>())
+	{
+		GS->RoundsToWin = RoundsToWin;
+		GS->RoundWinner = -1;
+		GS->NextRoundAt = 0.f;
+		GS->RoundEndsAt = GS->GetServerWorldTimeSeconds() + RoundTimeLimit;
+	}
+	GetWorldTimerManager().SetTimer(TimerHandle_RoundTime, this, &AFPSGameMode::OnRoundTimeUp, RoundTimeLimit, false);
+}
+
+void AFPSGameMode::CountTeams(int32 OutMembers[2], int32 OutAlive[2]) const
+{
+	OutMembers[0] = OutMembers[1] = OutAlive[0] = OutAlive[1] = 0;
 	for (APlayerState* PSBase : GameState->PlayerArray)
 	{
 		const AFPSPlayerState* PS = Cast<AFPSPlayerState>(PSBase);
@@ -221,13 +361,19 @@ int32 AFPSGameMode::FindWipedTeam() const
 		{
 			continue;
 		}
-		Members[PS->Team]++;
+		OutMembers[PS->Team]++;
 		const AFPSCharacter* Char = Cast<AFPSCharacter>(PS->GetPawn());
 		if (Char && !Char->IsDead())
 		{
-			Alive[PS->Team]++;
+			OutAlive[PS->Team]++;
 		}
 	}
+}
+
+int32 AFPSGameMode::FindWipedTeam() const
+{
+	int32 Members[2], Alive[2];
+	CountTeams(Members, Alive);
 	for (int32 Team = 0; Team < 2; ++Team)
 	{
 		if (Members[Team] > 0 && Alive[Team] == 0)
@@ -242,6 +388,26 @@ void AFPSGameMode::StartNextRound()
 {
 	bRoundEnding = false;
 	RoundNumber++;
+	if (AFPSGameState* GS = GetGameState<AFPSGameState>())
+	{
+		if (GS->MatchWinner >= 0)
+		{
+			// New match: rounds, team kills and everyone's K/D start over.
+			GS->MatchWinner = -1;
+			GS->TeamARounds = GS->TeamBRounds = 0;
+			GS->TeamAScore = GS->TeamBScore = 0;
+			RoundNumber = 1;
+			for (APlayerState* PSBase : GS->PlayerArray)
+			{
+				if (AFPSPlayerState* PS = Cast<AFPSPlayerState>(PSBase))
+				{
+					PS->Kills = PS->Deaths = 0;
+				}
+			}
+		}
+		GS->RoundNumber = RoundNumber;
+	}
+	BeginRoundClock();
 	UE_LOG(LogTemp, Warning, TEXT("[ROUND] round %d start"), RoundNumber);
 	// Everyone, alive or dead, goes back to their team's spawn with a fresh pawn.
 	for (FConstControllerIterator It = GetWorld()->GetControllerIterator(); It; ++It)

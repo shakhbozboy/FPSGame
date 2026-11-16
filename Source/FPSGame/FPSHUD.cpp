@@ -210,9 +210,7 @@ void AFPSHUD::DrawHUD()
 	const AFPSGameState* GS = GetWorld()->GetGameState<AFPSGameState>();
 	if (MyPS && GS && MyPS->Team >= 0)
 	{
-		const FString Top = FString::Printf(TEXT("You: Team %s    A %d - %d B    K %d / D %d"),
-			MyPS->Team == 0 ? TEXT("A") : TEXT("B"), GS->TeamAScore, GS->TeamBScore, MyPS->Kills, MyPS->Deaths);
-		DrawText(Top, MyPS->Team == 0 ? FLinearColor(0.4f, 0.7f, 1.f) : FLinearColor(1.f, 0.6f, 0.3f), Canvas->ClipX * 0.5f - 220.f, 20.f, nullptr, 1.4f);
+		DrawMatchInfo(GS, MyPS);
 
 		// Player under the crosshair: name and HP above the head, blue for a teammate, red for an enemy.
 		const AFPSCharacter* Aimed = nullptr;
@@ -269,5 +267,117 @@ void AFPSHUD::DrawHUD()
 		}
 	}
 
+	if (bShowScoreboard && GS && MyPS)
+	{
+		DrawScoreboard(GS, MyPS);
+	}
+
 	// Weapon name, health, ammo and the grenade arc are drawn by UFPSWeaponHUDWidget (UMG).
+}
+
+namespace
+{
+	const FLinearColor TeamColors[2] = { FLinearColor(0.35f, 0.65f, 1.f), FLinearColor(1.f, 0.55f, 0.25f) };
+	const TCHAR* TeamNames[2] = { TEXT("TEAM A"), TEXT("TEAM B") };
+}
+
+void AFPSHUD::DrawCentered(const FString& Text, const FLinearColor& Color, float X, float Y, float Scale)
+{
+	float W = 0.f, H = 0.f;
+	GetTextSize(Text, W, H, nullptr, Scale);
+	DrawText(Text, FLinearColor(0.f, 0.f, 0.f, 0.85f), X - W * 0.5f + 2.f, Y + 2.f, nullptr, Scale);
+	DrawText(Text, Color, X - W * 0.5f, Y, nullptr, Scale);
+}
+
+void AFPSHUD::DrawMatchInfo(const AFPSGameState* GS, const AFPSPlayerState* MyPS)
+{
+	const float CX = Canvas->ClipX * 0.5f;
+	const float Now = GS->GetServerWorldTimeSeconds();
+
+	// Top centre: [A rounds]  clock  [B rounds], your team underlined by its colour.
+	DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.45f), CX - 150.f, 10.f, 300.f, 44.f);
+	DrawRect(TeamColors[MyPS->Team], MyPS->Team == 0 ? CX - 150.f : CX + 70.f, 52.f, 80.f, 3.f);
+	DrawCentered(FString::FromInt(GS->TeamARounds), TeamColors[0], CX - 110.f, 14.f, 2.2f);
+	DrawCentered(FString::FromInt(GS->TeamBRounds), TeamColors[1], CX + 110.f, 14.f, 2.2f);
+	const bool bBreak = GS->RoundWinner >= 0;
+	const int32 Left = FMath::Max(0, FMath::CeilToInt((bBreak ? GS->NextRoundAt : GS->RoundEndsAt) - Now));
+	const FString Clock = FString::Printf(TEXT("%d:%02d"), Left / 60, Left % 60);
+	DrawCentered(Clock, bBreak || Left > 10 ? FLinearColor::White : FLinearColor(1.f, 0.3f, 0.3f), CX, 14.f, 1.8f);
+	DrawCentered(FString::Printf(TEXT("Round %d  -  first to %d"), GS->RoundNumber, GS->RoundsToWin), FLinearColor(0.8f, 0.8f, 0.8f), CX, 58.f, 1.f);
+
+	// Result banner during the break between rounds.
+	if (bBreak)
+	{
+		const float Y = Canvas->ClipY * 0.28f;
+		FString Title;
+		FLinearColor Color = FLinearColor::White;
+		if (GS->MatchWinner >= 0)
+		{
+			Title = FString::Printf(TEXT("%s WINS THE MATCH"), TeamNames[GS->MatchWinner]);
+			Color = TeamColors[GS->MatchWinner];
+		}
+		else if (GS->RoundWinner <= 1)
+		{
+			Title = FString::Printf(TEXT("%s WINS THE ROUND"), TeamNames[GS->RoundWinner]);
+			Color = TeamColors[GS->RoundWinner];
+		}
+		else
+		{
+			Title = TEXT("ROUND DRAW");
+		}
+		DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.5f), 0.f, Y - 12.f, Canvas->ClipX, 96.f);
+		DrawCentered(Title, Color, CX, Y, 2.6f);
+		const FString Sub = GS->MatchWinner >= 0
+			? FString::Printf(TEXT("%d - %d   -   new match in %d"), GS->TeamARounds, GS->TeamBRounds, Left)
+			: FString::Printf(TEXT("Next round in %d"), Left);
+		DrawCentered(Sub, FLinearColor(0.9f, 0.9f, 0.9f), CX, Y + 52.f, 1.3f);
+	}
+}
+
+void AFPSHUD::DrawScoreboard(const AFPSGameState* GS, const AFPSPlayerState* MyPS)
+{
+	// Two columns, one per team, sorted by kills.
+	TArray<const AFPSPlayerState*> Teams[2];
+	for (const APlayerState* P : GS->PlayerArray)
+	{
+		const AFPSPlayerState* PS = Cast<AFPSPlayerState>(P);
+		if (PS && PS->Team >= 0 && PS->Team <= 1)
+		{
+			Teams[PS->Team].Add(PS);
+		}
+	}
+	const float W = FMath::Min(Canvas->ClipX - 40.f, 900.f);
+	const float X0 = (Canvas->ClipX - W) * 0.5f;
+	const float Y0 = Canvas->ClipY * 0.18f;
+	const float ColW = W * 0.5f;
+	const float RowH = 26.f;
+	const int32 Rows = FMath::Max(Teams[0].Num(), Teams[1].Num());
+	DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.7f), X0, Y0, W, 86.f + Rows * RowH);
+	for (int32 T = 0; T < 2; ++T)
+	{
+		Teams[T].Sort([](const AFPSPlayerState& A, const AFPSPlayerState& B) { return A.Kills != B.Kills ? A.Kills > B.Kills : A.Deaths < B.Deaths; });
+		const float X = X0 + T * ColW + 16.f;
+		DrawText(FString::Printf(TEXT("%s   %d rounds   %d kills"), TeamNames[T], T == 0 ? GS->TeamARounds : GS->TeamBRounds, T == 0 ? GS->TeamAScore : GS->TeamBScore),
+			TeamColors[T], X, Y0 + 12.f, nullptr, 1.3f);
+		DrawText(TEXT("Player"), FLinearColor(0.6f, 0.6f, 0.6f), X, Y0 + 50.f, nullptr, 1.f);
+		DrawText(TEXT("K"), FLinearColor(0.6f, 0.6f, 0.6f), X + ColW - 150.f, Y0 + 50.f, nullptr, 1.f);
+		DrawText(TEXT("D"), FLinearColor(0.6f, 0.6f, 0.6f), X + ColW - 105.f, Y0 + 50.f, nullptr, 1.f);
+		DrawText(TEXT("Ping"), FLinearColor(0.6f, 0.6f, 0.6f), X + ColW - 70.f, Y0 + 50.f, nullptr, 1.f);
+		for (int32 i = 0; i < Teams[T].Num(); ++i)
+		{
+			const AFPSPlayerState* PS = Teams[T][i];
+			const float Y = Y0 + 76.f + i * RowH;
+			const AFPSCharacter* Char = Cast<AFPSCharacter>(PS->GetPawn());
+			const bool bDead = !Char || Char->IsDead();
+			if (PS == MyPS)
+			{
+				DrawRect(FLinearColor(1.f, 1.f, 1.f, 0.08f), X - 8.f, Y - 2.f, ColW - 16.f, RowH);
+			}
+			const FLinearColor C = bDead ? FLinearColor(0.5f, 0.5f, 0.5f) : FLinearColor::White;
+			DrawText(PS->GetPlayerName() + (bDead ? TEXT("  (dead)") : TEXT("")), C, X, Y, nullptr, 1.1f);
+			DrawText(FString::FromInt(PS->Kills), C, X + ColW - 150.f, Y, nullptr, 1.1f);
+			DrawText(FString::FromInt(PS->Deaths), C, X + ColW - 105.f, Y, nullptr, 1.1f);
+			DrawText(PS->IsABot() ? TEXT("BOT") : FString::FromInt(FMath::RoundToInt(PS->GetPingInMilliseconds())), C, X + ColW - 70.f, Y, nullptr, 1.1f);
+		}
+	}
 }

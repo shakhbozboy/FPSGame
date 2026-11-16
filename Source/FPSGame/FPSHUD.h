@@ -15,6 +15,9 @@ public:
 	virtual void BeginPlay() override;
 	virtual void DrawHUD() override;
 
+	// Held Tab: the scoreboard.
+	bool bShowScoreboard = false;
+
 protected:
 	// Weapon name, ammo / grenade count and the grenade arc (UMG). A Widget Blueprint subclass can replace the layout.
 	UPROPERTY(EditDefaultsOnly, Category = "HUD")
@@ -29,4 +32,10 @@ private:
 	TObjectPtr<UTexture2D> ScopeMask;
 
 	UTexture2D* GetScopeMask();
+
+	// Rounds and clock at the top, round / match result banner, and the Tab scoreboard.
+	void DrawMatchInfo(const class AFPSGameState* GS, const class AFPSPlayerState* MyPS);
+	void DrawScoreboard(const class AFPSGameState* GS, const class AFPSPlayerState* MyPS);
+	// Text centred on X, with a dark shadow.
+	void DrawCentered(const FString& Text, const FLinearColor& Color, float X, float Y, float Scale);
 };

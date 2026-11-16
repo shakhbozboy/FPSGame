@@ -103,6 +103,8 @@ public:
 	USoundBase* GetReloadSound() const { return ReloadSound; }
 
 	bool IsMelee() const { return bMelee; }
+	bool IsAutomatic() const { return bAutomatic; }
+	int32 GetPelletsPerShot() const { return PelletsPerShot; }
 	bool IsThrowable() const { return bThrowable; }
 
 	// --- Grenade (only meaningful when IsThrowable())

@@ -1,4 +1,5 @@
 #include "FPSGrenade.h"
+#include "FPSLocalView.h"
 #include "FPSSound.h"
 #include "FPSExplosionFX.h"
 #include "Components/SphereComponent.h"
@@ -120,6 +121,7 @@ void AFPSGrenade::Explode()
 	Movement->Deactivate();
 
 	const FVector Center = GetActorLocation() + FVector(0.f, 0.f, 10.f);
+	FPSNoise::Report(this, Center, 1.5f, FPSNoise::Explosion);
 	UGameplayStatics::ApplyRadialDamageWithFalloff(this, Damage, 1.f, Center, Radius * 0.25f, Radius, 1.f,
 		UDamageType::StaticClass(), TArray<AActor*>(), this, InstigatorController.Get(), ECC_Visibility);
 	MulticastExplodeFX();

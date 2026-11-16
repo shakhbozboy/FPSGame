@@ -1,7 +1,14 @@
 #include "FPSCharacter.h"
+#include "FPSLocalView.h"
 #include "FPSWeapon.h"
 #include "FPSGameMode.h"
 #include "FPSPlayerState.h"
+#include "Engine/SkeletalMesh.h"
+#include "FPSHUD.h"
+#include "FPSImpactFX.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "Algo/Find.h"
 #include "FPSBackendSubsystem.h"
 #include "Net/UnrealNetwork.h"
 #include "Components/StaticMeshComponent.h"
@@ -25,6 +32,7 @@
 #include "Misc/Paths.h"
 #include "FPSBodyAnimInstance.h"
 #include "FPSGrenadeNotifies.h"
+#include "FPSPauseMenu.h"
 #include "Animation/AnimMontage.h"
 #include "FPSSound.h"
 #include "Sound/SoundBase.h"
@@ -104,6 +112,8 @@ AFPSCharacter::AFPSCharacter()
 void AFPSCharacter::BeginPlay()
 {
 	Super::BeginPlay();
+	// The team arrives with the player state (later on clients): check until it is known, then dress the body.
+	GetWorldTimerManager().SetTimer(TimerHandle_TeamLook, this, &AFPSCharacter::TryApplyTeamLook, 0.2f, true, 0.f);
 
 	if (FParse::Param(FCommandLine::Get(), TEXT("GrenadeTest")))
 	{
@@ -577,6 +587,24 @@ void AFPSCharacter::UpdateKnifePose(FVector& MotionLocation, FRotator& MotionRot
 	}
 }
 
+void AFPSCharacter::SetScoreboardVisible(bool bVisible)
+{
+	const APlayerController* PC = Cast<APlayerController>(GetController());
+	if (AFPSHUD* HUD = PC ? PC->GetHUD<AFPSHUD>() : nullptr)
+	{
+		HUD->bShowScoreboard = bVisible;
+	}
+}
+
+void AFPSCharacter::TogglePauseMenu()
+{
+	if (APlayerController* PC = Cast<APlayerController>(GetController()))
+	{
+		StopFire();
+		SFPSPauseMenu::Toggle(PC);
+	}
+}
+
 void AFPSCharacter::Inspect()
 {
 	if (CurrentWeapon && CurrentWeapon->IsMelee() && !bPlayerDead)
@@ -640,7 +668,7 @@ void AFPSCharacter::ShowHitMarker(bool bHeadshot)
 	{
 		if (USoundBase* Confirm = LoadObject<USoundBase>(nullptr, TEXT("/Game/Audio/Player/Headshot_Confirm.Headshot_Confirm"), nullptr, LOAD_NoWarn | LOAD_Quiet))
 		{
-			UGameplayStatics::PlaySound2D(this, Confirm);
+			FPSPlayOwnerSound2D(this, Confirm);
 		}
 	}
 }
@@ -756,6 +784,11 @@ void AFPSCharacter::ReturnToIdle()
 void AFPSCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 {
 	Super::SetupPlayerInputComponent(PlayerInputComponent);
+	// Esc: in-game menu (resume / restart match / main menu / quit). While it is open the menu itself handles Esc.
+	PlayerInputComponent->BindKey(EKeys::Escape, IE_Pressed, this, &AFPSCharacter::TogglePauseMenu);
+	// Tab (held): scoreboard.
+	PlayerInputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &AFPSCharacter::ShowScoreboard);
+	PlayerInputComponent->BindKey(EKeys::Tab, IE_Released, this, &AFPSCharacter::HideScoreboard);
 
 	if (UEnhancedInputComponent* EnhancedInput = Cast<UEnhancedInputComponent>(PlayerInputComponent))
 	{
@@ -831,22 +864,41 @@ void AFPSCharacter::UpdateFootsteps(float DeltaSeconds)
 		return;
 	}
 	StepDistance = 0.f;
-	int32 Index = FMath::RandRange(0, FootstepSounds.Num() - 1);
-	if (Index == LastStepIndex && FootstepSounds.Num() > 1)
+	const FVector Feet = GetActorLocation() - FVector(0.f, 0.f, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+	// What the feet are on: metal (containers, drums) has its own steps.
+	FHitResult Ground;
+	FCollisionQueryParams GroundParams(SCENE_QUERY_STAT(Footstep), false, this);
+	GroundParams.bReturnPhysicalMaterial = true;
+	const bool bMetal = GetWorld()->LineTraceSingleByChannel(Ground, Feet + FVector(0.f, 0.f, 10.f), Feet - FVector(0.f, 0.f, 40.f), ECC_Visibility, GroundParams)
+		&& FPSSurface::Of(Ground) == FPSSurface::Metal;
+	if (bMetal && MetalFootstepSounds.Num() == 0)
 	{
-		Index = (Index + 1) % FootstepSounds.Num();
+		for (int32 i = 1; i <= 4; ++i)
+		{
+			const FString Path = FString::Printf(TEXT("/Game/Audio/Surfaces/Footstep_Metal_%02d.Footstep_Metal_%02d"), i, i);
+			if (USoundBase* Sound = LoadObject<USoundBase>(nullptr, *Path))
+			{
+				MetalFootstepSounds.Add(Sound);
+			}
+		}
+	}
+	const TArray<TObjectPtr<USoundBase>>& Steps = bMetal && MetalFootstepSounds.Num() > 0 ? MetalFootstepSounds : FootstepSounds;
+	int32 Index = FMath::RandRange(0, Steps.Num() - 1);
+	if (Index == LastStepIndex && Steps.Num() > 1)
+	{
+		Index = (Index + 1) % Steps.Num();
 	}
 	LastStepIndex = Index;
-	const FVector Feet = GetActorLocation() - FVector(0.f, 0.f, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
 	const float Pitch = FMath::FRandRange(0.92f, 1.08f);
-	if (IsLocallyControlled())
+	FPSNoise::Report(this, Feet, bMetal ? 0.45f : 0.3f, FPSNoise::Footstep);
+	if (FPSIsLocalHuman(this))
 	{
 		// Your own steps: not 3D, so they sound the same in both ears whichever way you move.
-		UGameplayStatics::PlaySound2D(this, FootstepSounds[Index], 0.45f, Pitch);
+		FPSPlayOwnerSound2D(this, Steps[Index], bMetal ? 0.55f : 0.45f, Pitch);
 	}
 	else
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, FootstepSounds[Index], Feet, FRotator::ZeroRotator, 1.f, Pitch, 0.f, FPSGetAttenuation(200.f, 2000.f));
+		UGameplayStatics::PlaySoundAtLocation(this, Steps[Index], Feet, FRotator::ZeroRotator, 1.f, Pitch, 0.f, FPSGetAttenuation(200.f, 2000.f));
 	}
 }
 
@@ -1015,6 +1067,10 @@ void AFPSCharacter::ApplyViewModeToPrimitives()
 	// world geometry while looking from the third-person camera so the hold can be judged.
 	const EFirstPersonPrimitiveType Type = bThirdPerson ? EFirstPersonPrimitiveType::None : EFirstPersonPrimitiveType::FirstPerson;
 	ViewmodelArms->SetFirstPersonPrimitiveType(Type);
+	if (ViewmodelSleeves)
+	{
+		ViewmodelSleeves->SetFirstPersonPrimitiveType(Type);
+	}
 	for (AFPSWeapon* Weapon : Weapons)
 	{
 		if (!Weapon)
@@ -1043,6 +1099,20 @@ float AFPSCharacter::GetCameraFOV() const
 void AFPSCharacter::UpdateViewmodelArms(float DeltaSeconds)
 {
 	ViewmodelArms->CopyPoseFromSkeletalComponent(FirstPersonMesh);
+	if (ViewmodelArms->GetSkinnedAsset() != FirstPersonMesh->GetSkinnedAsset() && ViewmodelArms->GetSkinnedAsset())
+	{
+		// A different skeleton (the survivalist's UE4 rig): local copies put the shoulders on another spine
+		// bone, so place every shared bone where the first-person rig has it (both share one component space).
+		const FReferenceSkeleton& RefSkel = ViewmodelArms->GetSkinnedAsset()->GetRefSkeleton();
+		for (int32 i = 0; i < RefSkel.GetNum(); ++i) // parents come before children
+		{
+			const FName Bone = RefSkel.GetBoneName(i);
+			if (FirstPersonMesh->GetBoneIndex(Bone) != INDEX_NONE)
+			{
+				ViewmodelArms->SetBoneTransformByName(Bone, FirstPersonMesh->GetSocketTransform(Bone, RTS_Component), EBoneSpaces::ComponentSpace);
+			}
+		}
+	}
 
 	const bool bWantIK = CurrentWeapon && !CurrentWeapon->IsReloading() && (CurrentWeapon->GetLeftHandMode() == ELeftHandMode::IKGrip
 		|| (CurrentWeapon->IsThrowable() && CurrentWeapon->GetGrenadeState() == EGrenadeState::PinPull));
@@ -1431,6 +1501,130 @@ void AFPSCharacter::NotifyControllerChanged()
 	SetupLocalView();
 }
 
+FName AFPSCharacter::GetUpperChestBone() const
+{
+	// UE5 mannequin: spine_05; the older UE4 skeleton (Team B's model) tops out at spine_03.
+	const USkeletalMesh* Asset = GetMesh()->GetSkeletalMeshAsset();
+	return Asset && Asset->GetRefSkeleton().FindBoneIndex(TEXT("spine_05")) != INDEX_NONE ? FName(TEXT("spine_05")) : FName(TEXT("spine_03"));
+}
+
+void AFPSCharacter::TryApplyTeamLook()
+{
+	const AFPSPlayerState* PS = GetPlayerState<AFPSPlayerState>();
+	if (!PS || PS->Team < 0)
+	{
+		return;
+	}
+	GetWorldTimerManager().ClearTimer(TimerHandle_TeamLook);
+	if (bPlayerDead)
+	{
+		return;
+	}
+	USkeletalMesh* TeamMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Survivalist/Mesh/SK_Military_Survivalist.SK_Military_Survivalist"));
+	if (!TeamMesh)
+	{
+		return;
+	}
+	USkeletalMeshComponent* Body = GetMesh();
+	Body->SetSkeletalMesh(TeamMesh, true);
+	Body->SetPhysicsAsset(TeamMesh->GetPhysicsAsset());
+	// The body anim instance reloads clips converted to this skeleton (see UFPSBodyAnimInstance::LoadAnims).
+	Body->SetAnimInstanceClass(nullptr);
+	Body->SetAnimInstanceClass(UFPSBodyAnimInstance::StaticClass());
+	if (IsLocallyControlled() && IsPlayerControlled())
+	{
+		Body->HideBoneByName(GetUpperChestBone(), PBO_None);
+		// First-person arms: the survivalist's dedicated first-person gloved arms, with its first-person
+		// sleeves following the same pose (posed from the first-person rig, see UpdateViewmodelArms).
+		USkeletalMesh* ArmsMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Survivalist/FPSArms/SK_Miliary_FPS_Arms_Gloves1.SK_Miliary_FPS_Arms_Gloves1"));
+		USkeletalMesh* SleevesMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Survivalist/FPSArms/SK_Miliary_Military_FPS_Shirt3.SK_Miliary_Military_FPS_Shirt3"));
+		if (ArmsMesh)
+		{
+			ViewmodelArms->SetSkinnedAssetAndUpdate(ArmsMesh);
+			// The old arms model had slots swapped for an invisible material (ViewmodelArmsHiddenSlots); those
+			// overrides stay on the component and would hide these hands.
+			ViewmodelArms->EmptyOverrideMaterials();
+			UE_LOG(LogTemp, Warning, TEXT("[TEAM] first-person arms %s, %d material slots"), *ArmsMesh->GetName(), ViewmodelArms->GetNumMaterials());
+			if (SleevesMesh && !ViewmodelSleeves)
+			{
+				ViewmodelSleeves = NewObject<USkeletalMeshComponent>(this, TEXT("ViewmodelSleeves"));
+				ViewmodelSleeves->SetSkeletalMesh(SleevesMesh);
+				ViewmodelSleeves->SetupAttachment(ViewmodelArms);
+				ViewmodelSleeves->SetOnlyOwnerSee(true);
+				ViewmodelSleeves->CastShadow = false;
+				ViewmodelSleeves->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				ViewmodelSleeves->SetFirstPersonPrimitiveType(bThirdPerson ? EFirstPersonPrimitiveType::None : EFirstPersonPrimitiveType::FirstPerson);
+				ViewmodelSleeves->RegisterComponent();
+				ViewmodelSleeves->SetLeaderPoseComponent(ViewmodelArms);
+			}
+		}
+	}
+	ApplyOutfitVariants(PS->GetPlayerName());
+	UpdateThirdPersonWeapon(CurrentWeapon ? GetWeaponSlot(CurrentWeapon) : ReplicatedSlot);
+	UE_LOG(LogTemp, Warning, TEXT("[TEAM] %s wears %s"), *GetName(), *TeamMesh->GetName());
+}
+
+void AFPSCharacter::ApplyOutfitVariants(const FString& PlayerName)
+{
+	// Colour variants shipped with the survivalist (Survivalist_Textures.zip), per material slot.
+	struct FOutfitPart
+	{
+		const TCHAR* Material;
+		TArray<const TCHAR*> Textures;
+	};
+	static const FOutfitPart Parts[] = {
+		{ TEXT("Mat_Military_Cap_1"), { TEXT("T_Military_Cap1_skin1_color"), TEXT("T_Military_Cap1_skin2_color"), TEXT("T_Military_Cap1_skin3_color"), TEXT("T_Military_Cap1_skin4_color") } },
+		{ TEXT("Mat_Military_Backpack_1"), { TEXT("T_Military_Backpack1_color_skin1"), TEXT("T_Military_Backpack1_color_skin2"), TEXT("T_Military_Backpack1_color_skin3"), TEXT("T_Military_Backpack1_color_skin4") } },
+		{ TEXT("Mat_Military_Vest_1"), { TEXT("T_Military_Vest1_Skin1_color"), TEXT("T_Military_Vest1_Skin2_color"), TEXT("T_Military_Vest1_Skin3_color") } },
+		{ TEXT("Mat_Military_Pouches_1"), { TEXT("T_Military_Pouches1_Skin1_color"), TEXT("T_Military_Pouches1_Skin2_color"), TEXT("T_Military_Pouches1_Skin3_color") } },
+		{ TEXT("Mat_Military_Shirt_3"), { TEXT("T_Military_Shirt3_Skin1_color"), TEXT("T_Military_Shirt3_Skin2_color"), TEXT("T_Military_Shirt3_Skin3_color") } },
+		{ TEXT("Mat_Military_Pants_2"), { TEXT("T_Military_Pants2_color_skin1"), TEXT("T_Military_Pants2_color_skin2"), TEXT("T_Military_Pants2_color_skin3") } },
+		{ TEXT("Mat_Military_Boots_3"), { TEXT("T_Military_Boots3_Skin1_color"), TEXT("T_Military_Boots3_Skin2_color"), TEXT("T_Military_Boots3_Skin3_color") } },
+		{ TEXT("Mat_Military_Gloves_1"), { TEXT("T_Military_Gloves1_color_skin1"), TEXT("T_Military_Gloves1_color_skin2") } },
+	};
+	// Seeded by the player's name (replicated), so every machine dresses the same player the same way.
+	FRandomStream Stream(int32(GetTypeHash(PlayerName)));
+	USkeletalMeshComponent* Body = GetMesh();
+	TArray<FString> Picked;
+	for (const FOutfitPart& Part : Parts)
+	{
+		const int32 Choice = Stream.RandRange(0, Part.Textures.Num() - 1);
+		const int32 Slot = Body->GetMaterials().IndexOfByPredicate([&](const UMaterialInterface* M) { return M && M->GetName() == Part.Material; });
+		const FString TexPath = FString::Printf(TEXT("/Game/Characters/Survivalist/Textures/%s.%s"), Part.Textures[Choice], Part.Textures[Choice]);
+		UTexture* Tex = LoadObject<UTexture>(nullptr, *TexPath);
+		if (Slot == INDEX_NONE || !Tex)
+		{
+			continue;
+		}
+		if (UMaterialInstanceDynamic* MID = Body->CreateDynamicMaterialInstance(Slot))
+		{
+			MID->SetTextureParameterValue(TEXT("DiffuseColorMap"), Tex);
+			Picked.Add(FString::Printf(TEXT("%s=%d"), Part.Material + 13, Choice + 1));
+		}
+		// Your own first-person sleeves and gloves match your body.
+		for (UMeshComponent* Viewmodel : { (UMeshComponent*)ViewmodelArms.Get(), (UMeshComponent*)ViewmodelSleeves.Get() })
+		{
+			if (!Viewmodel || !IsLocallyControlled())
+			{
+				continue;
+			}
+			const TArray<UMaterialInterface*> Mats = Viewmodel->GetMaterials();
+			for (int32 i = 0; i < Mats.Num(); ++i)
+			{
+				// Match by the asset name (a dynamic instance made earlier keeps its parent's name as a prefix).
+				if (Mats[i] && Mats[i]->GetName().StartsWith(Part.Material))
+				{
+					if (UMaterialInstanceDynamic* ArmMID = Viewmodel->CreateDynamicMaterialInstance(i))
+					{
+						ArmMID->SetTextureParameterValue(TEXT("DiffuseColorMap"), Tex);
+					}
+				}
+			}
+		}
+	}
+	UE_LOG(LogTemp, Warning, TEXT("[TEAM] %s outfit %s"), *PlayerName, *FString::Join(Picked, TEXT(" ")));
+}
+
 void AFPSCharacter::SetupLocalView()
 {
 	// Runs once this character is controlled on this machine (on a client that can be after BeginPlay).
@@ -1443,7 +1637,7 @@ void AFPSCharacter::SetupLocalView()
 	if (GetMesh()->GetSkeletalMeshAsset())
 	{
 		// spine_05 = upper chest: hides shoulders, arms, neck and head, leaving the lower torso and legs.
-		GetMesh()->HideBoneByName(TEXT("spine_05"), PBO_None);
+		GetMesh()->HideBoneByName(GetUpperChestBone(), PBO_None);
 	}
 	if (UEnhancedInputLocalPlayerSubsystem* Subsystem = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer()))
 	{
@@ -1620,27 +1814,27 @@ void AFPSCharacter::StartRagdoll()
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
 	USkeletalMeshComponent* Body = GetMesh();
-	if (!Body->GetPhysicsAsset())
-	{
-		Body->SetPhysicsAsset(LoadObject<UPhysicsAsset>(nullptr, TEXT("/Game/Mercenary_Male_WaveforceStudio/Rig/PA_MER_ME.PA_MER_ME")));
-	}
 	// The owner's body had its upper half hidden for the first-person view; show it all now.
-	Body->UnHideBoneByName(TEXT("spine_05"));
+	Body->UnHideBoneByName(GetUpperChestBone());
 	Body->SetVisibility(true, false);
 	Body->SetOwnerNoSee(false);
-	Body->SetCollisionProfileName(TEXT("Ragdoll"));
-	// Fast-moving ragdoll: sweep so it hits walls instead of passing through.
-	Body->SetAllUseCCD(true);
-	Body->SetAllBodiesSimulatePhysics(true);
-	Body->SetSimulatePhysics(true);
-	Body->WakeAllRigidBodies();
-	Body->bBlendPhysics = true;
-	// Every bone gets the same velocity change, so the whole body is thrown along the killing shot.
-	// Whole body gets a light push; chest and head get the full blow, so the upper body is slammed back
-	// and the legs trail behind (falls over backwards instead of hopping).
-	Body->AddImpulseToAllBodiesBelow(FVector(DeathImpulse) * 0.3f, NAME_None, true, true);
-	Body->AddImpulseToAllBodiesBelow(FVector(DeathImpulse) * 0.8f, TEXT("spine_03"), true, true);
-	UE_LOG(LogTemp, Warning, TEXT("[DEATH] %s ragdoll physicsAsset=%s impulse=%s"), *GetName(), *GetNameSafe(Body->GetPhysicsAsset()), *FVector(DeathImpulse).ToString());
+
+	// A death clip picked from the hit direction plays first; physics takes over near its end, so the body
+	// still settles against whatever is around it.
+	float DeathClipLength = 0.f;
+	if (UFPSBodyAnimInstance* BodyAnim = Cast<UFPSBodyAnimInstance>(Body->GetAnimInstance()))
+	{
+		DeathClipLength = BodyAnim->PlayDeath(FVector(DeathImpulse), bIsCrouched);
+	}
+	bDeathClipPlayed = DeathClipLength > 0.f;
+	if (bDeathClipPlayed)
+	{
+		GetWorldTimerManager().SetTimer(TimerHandle_DeathRagdoll, this, &AFPSCharacter::StartRagdollPhysics, DeathClipLength * 0.7f, false);
+	}
+	else
+	{
+		StartRagdollPhysics();
+	}
 
 	// Drop the gun.
 	if (ThirdPersonWeapon->GetStaticMesh())
@@ -1659,6 +1853,31 @@ void AFPSCharacter::StartRagdoll()
 		FirstPersonCamera->SetActive(false);
 		ThirdPersonCamera->SetActive(true);
 	}
+}
+
+void AFPSCharacter::StartRagdollPhysics()
+{
+	USkeletalMeshComponent* Body = GetMesh();
+	const bool bAfterClip = bDeathClipPlayed;
+	if (!Body->GetPhysicsAsset())
+	{
+		Body->SetPhysicsAsset(LoadObject<UPhysicsAsset>(nullptr, TEXT("/Game/Mercenary_Male_WaveforceStudio/Rig/PA_MER_ME.PA_MER_ME")));
+	}
+	Body->SetCollisionProfileName(TEXT("Ragdoll"));
+	// Fast-moving ragdoll: sweep so it hits walls instead of passing through.
+	Body->SetAllUseCCD(true);
+	Body->SetAllBodiesSimulatePhysics(true);
+	Body->SetSimulatePhysics(true);
+	Body->WakeAllRigidBodies();
+	Body->bBlendPhysics = true;
+	// Every bone gets the same velocity change, so the whole body is thrown along the killing shot.
+	// Whole body gets a light push; chest and head get the full blow, so the upper body is slammed back
+	// and the legs trail behind (falls over backwards instead of hopping).
+	// After a death clip the body is already falling, so only a light push; without one, the full blow.
+	const float Push = bAfterClip ? 0.25f : 1.f;
+	Body->AddImpulseToAllBodiesBelow(FVector(DeathImpulse) * 0.3f * Push, NAME_None, true, true);
+	Body->AddImpulseToAllBodiesBelow(FVector(DeathImpulse) * 0.8f * Push, TEXT("spine_03"), true, true);
+	UE_LOG(LogTemp, Warning, TEXT("[DEATH] %s ragdoll physicsAsset=%s impulse=%s push=%.2f"), *GetName(), *GetNameSafe(Body->GetPhysicsAsset()), *FVector(DeathImpulse).ToString(), Push);
 }
 
 void AFPSCharacter::NotifyHitMarker(bool bHeadshot)
@@ -1681,9 +1900,10 @@ void AFPSCharacter::ServerReloadFX_Implementation()
 void AFPSCharacter::MulticastReloadFX_Implementation()
 {
 	BodyReloadTime = GetWorld()->GetTimeSeconds();
+	FPSNoise::Report(this, GetActorLocation(), 0.15f, FPSNoise::Reload);
 	// The reloading player already hears their own reload.
 	const AFPSWeapon* Weapon = Weapons.IsValidIndex(ReplicatedSlot) ? Weapons[ReplicatedSlot].Get() : nullptr;
-	if (!IsLocallyControlled() && Weapon && Weapon->GetReloadSound())
+	if (!FPSIsLocalHuman(this) && Weapon && Weapon->GetReloadSound())
 	{
 		UGameplayStatics::PlaySoundAtLocation(this, Weapon->GetReloadSound(), GetActorLocation(), FRotator::ZeroRotator, 1.f, 1.f, 0.f, FPSGetAttenuation(150.f, 1200.f));
 	}
@@ -1723,7 +1943,7 @@ void AFPSCharacter::ClientTookHit_Implementation(bool bHeadshot)
 	}
 	if (Sound)
 	{
-		UGameplayStatics::PlaySound2D(this, Sound, 1.f, FMath::FRandRange(0.95f, 1.05f));
+		FPSPlayOwnerSound2D(this, Sound, 1.f, FMath::FRandRange(0.95f, 1.05f));
 	}
 }
 
@@ -1777,14 +1997,18 @@ void AFPSCharacter::MulticastActionFX_Implementation(bool bThrow)
 void AFPSCharacter::MulticastShotFX_Implementation(int32 InSlot, const TArray<FVector>& Impacts)
 {
 	BodyFireTime = GetWorld()->GetTimeSeconds();
-	if (ThirdPersonMuzzle && ThirdPersonMuzzle->GetStaticMesh() && !IsLocallyControlled())
+	if (HasAuthority() && Weapons.IsValidIndex(InSlot) && !Weapons[InSlot]->IsMelee())
+	{
+		FPSNoise::Report(this, GetActorLocation(), 1.f, FPSNoise::Gunshot);
+	}
+	if (ThirdPersonMuzzle && ThirdPersonMuzzle->GetStaticMesh() && !FPSIsLocalHuman(this))
 	{
 		ThirdPersonMuzzle->SetRelativeRotation(ThirdPersonMuzzle->GetRelativeRotation() + FRotator(0.f, 0.f, FMath::FRandRange(40.f, 140.f)));
 		ThirdPersonMuzzle->SetHiddenInGame(false);
 		GetWorldTimerManager().SetTimer(TimerHandle_ThirdPersonMuzzle, FTimerDelegate::CreateWeakLambda(this, [this]() { if (ThirdPersonMuzzle) { ThirdPersonMuzzle->SetHiddenInGame(true); } }), 0.05f, false);
 	}
-	// The shooter already drew their own shot.
-	if (IsLocallyControlled() || !Weapons.IsValidIndex(InSlot))
+	// The shooter already drew their own shot (a bot draws nothing itself, so the host shows it here).
+	if (FPSIsLocalHuman(this) || !Weapons.IsValidIndex(InSlot))
 	{
 		return;
 	}
