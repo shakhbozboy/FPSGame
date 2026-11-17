@@ -514,7 +514,7 @@ void SFPSMainMenu::StartListenServer()
 	}
 	const FString Options = TEXT("listen") + TravelOptions() + BotOptions();
 	const TArray<FFPSMapEntry>& MapEntries = GetDefault<UFPSMapList>()->Maps;
-	const FString MapPath = MapEntries.IsValidIndex(SelectedMap) ? MapEntries[SelectedMap].Path : FString(TEXT("/Game/Maps/TestMap"));
+	const FString MapPath = MapEntries.IsValidIndex(SelectedMap) ? MapEntries[SelectedMap].Path : FString(TEXT("/Game/Maps/Asosiy"));
 	UE_LOG(LogTemp, Warning, TEXT("[MENU] host %s ?%s"), *MapPath, *Options);
 	Close();
 	UGameplayStatics::OpenLevel(P, FName(*MapPath), true, Options);

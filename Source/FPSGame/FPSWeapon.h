@@ -65,6 +65,13 @@ public:
 	// Attaches so the weapon's grip socket sits exactly on the given hand socket.
 	void AttachToHand(USceneComponent* HandMesh, FName HandSocket);
 
+	// Live grip tuning (console GunNudge / LeftNudge); values are printed to bake into the weapon Blueprint.
+	const FTransform& GetHandAdjustment() const { return HandAdjustment; }
+	void SetHandAdjustment(const FTransform& T) { HandAdjustment = T; }
+	bool HasLeftHandGrip() const { return bHasLeftHandGrip; }
+	const FTransform& GetLeftHandGrip() const { return LeftHandGrip; }
+	void SetLeftHandGrip(const FTransform& T) { LeftHandGrip = T; }
+
 	UFUNCTION(BlueprintPure, Category = "Weapon")
 	bool IsReloading() const { return bIsReloading; }
 

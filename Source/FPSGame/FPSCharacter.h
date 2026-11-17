@@ -278,6 +278,17 @@ public:
 	UFUNCTION(Exec)
 	void viewmodel_offset_z(float Value);
 
+	// Grip tuning: nudge the current gun in the right hand / the left hand on the gun (cm, degrees). GripPrint shows values.
+	UFUNCTION(Exec)
+	void GunNudge(float X, float Y, float Z, float Pitch = 0.f, float Yaw = 0.f, float Roll = 0.f);
+	UFUNCTION(Exec)
+	void LeftNudge(float X, float Y, float Z, float Pitch = 0.f, float Yaw = 0.f, float Roll = 0.f);
+	UFUNCTION(Exec)
+	void GripPrint();
+	// Sets the gun's hand offset absolutely: MoveGun X Y Z Pitch Yaw Roll (cm, degrees). MoveGun 0 0 0 resets.
+	UFUNCTION(Exec)
+	void MoveGun(float X, float Y, float Z, float Pitch = 0.f, float Yaw = 0.f, float Roll = 0.f);
+
 	UFUNCTION(Exec)
 	void viewmodel_presetpos(int32 Preset);
 

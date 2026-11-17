@@ -1295,6 +1295,61 @@ void AFPSCharacter::viewmodel_offset_z(float Value)
 	ViewmodelOffsetZ = FMath::Clamp(Value, -2.f, 2.f);
 }
 
+void AFPSCharacter::GunNudge(float X, float Y, float Z, float Pitch, float Yaw, float Roll)
+{
+	if (!CurrentWeapon) return;
+	FTransform T = CurrentWeapon->GetHandAdjustment();
+	T.SetLocation(T.GetLocation() + FVector(X, Y, Z));
+	T.SetRotation((T.Rotator() + FRotator(Pitch, Yaw, Roll)).Quaternion());
+	CurrentWeapon->SetHandAdjustment(T);
+	CurrentWeapon->AttachToHand(FirstPersonMesh, WeaponAttachSocket);
+	GripPrint();
+}
+
+void AFPSCharacter::LeftNudge(float X, float Y, float Z, float Pitch, float Yaw, float Roll)
+{
+	if (!CurrentWeapon) return;
+	if (CurrentWeapon->HasLeftHandGrip())
+	{
+		FTransform T = CurrentWeapon->GetLeftHandGrip();
+		T.SetLocation(T.GetLocation() + FVector(X, Y, Z));
+		T.SetRotation((T.Rotator() + FRotator(Pitch, Yaw, Roll)).Quaternion());
+		CurrentWeapon->SetLeftHandGrip(T);
+	}
+	else
+	{
+		LeftHandIKOffset += FVector(X, Y, Z);
+	}
+	GripPrint();
+}
+
+void AFPSCharacter::MoveGun(float X, float Y, float Z, float Pitch, float Yaw, float Roll)
+{
+	if (!CurrentWeapon) return;
+	CurrentWeapon->SetHandAdjustment(FTransform(FRotator(Pitch, Yaw, Roll), FVector(X, Y, Z)));
+	CurrentWeapon->AttachToHand(FirstPersonMesh, WeaponAttachSocket);
+	GripPrint();
+}
+
+void AFPSCharacter::GripPrint()
+{
+	if (!CurrentWeapon) return;
+	const FTransform& H = CurrentWeapon->GetHandAdjustment();
+	FString Msg = FString::Printf(TEXT("[Grip] %s HandAdjustment Loc=%s Rot=%s"), *GetNameSafe(CurrentWeapon->GetClass()),
+		*H.GetLocation().ToString(), *H.Rotator().ToString());
+	if (CurrentWeapon->HasLeftHandGrip())
+	{
+		const FTransform& L = CurrentWeapon->GetLeftHandGrip();
+		Msg += FString::Printf(TEXT(" | LeftHandGrip Loc=%s Rot=%s"), *L.GetLocation().ToString(), *L.Rotator().ToString());
+	}
+	else
+	{
+		Msg += FString::Printf(TEXT(" | LeftHandIKOffset=%s"), *LeftHandIKOffset.ToString());
+	}
+	UE_LOG(LogTemp, Display, TEXT("%s"), *Msg);
+	if (GEngine) GEngine->AddOnScreenDebugMessage(9123, 15.f, FColor::Cyan, Msg);
+}
+
 void AFPSCharacter::viewmodel_presetpos(int32 Preset)
 {
 	switch (Preset)

@@ -880,11 +880,21 @@ void AFPSBotController::UpdateStuck()
 	}
 	else if (T - ProgressTime > Settings->StuckSeconds)
 	{
-		// Not getting anywhere: hop and pick somewhere else.
+		// Not getting anywhere: hop, then back off to a nearby reachable spot (a fresh map-wide roam
+		// point can lead straight back into the same obstacle).
 		Self->Jump();
 		StopMovement();
 		bMoving = false;
 		ProgressTime = T;
+		if (UNavigationSystemV1* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld()))
+		{
+			FNavLocation Escape;
+			if (Nav->GetRandomReachablePointInRadius(Self->GetActorLocation(), 600.f, Escape)
+				&& FVector::Dist2D(Escape.Location, Self->GetActorLocation()) > 200.f)
+			{
+				MoveToPoint(Escape.Location, false);
+			}
+		}
 		if (Mode == EBotMode::Roam || Mode == EBotMode::Investigate)
 		{
 			NoiseTime = -1000.0;

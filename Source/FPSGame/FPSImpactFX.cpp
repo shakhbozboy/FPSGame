@@ -8,7 +8,7 @@
 
 namespace
 {
-	constexpr float Lifetime = 0.35f;
+	constexpr float ImpactLifetime = 0.35f;
 	constexpr int32 NumSparks = 7;
 
 	USoundBase* PickSound(uint8 Surface)
@@ -31,7 +31,7 @@ AFPSImpactFX::AFPSImpactFX()
 	PrimaryActorTick.bCanEverTick = true;
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	SetReplicates(false);
-	InitialLifeSpan = Lifetime;
+	InitialLifeSpan = ImpactLifetime;
 }
 
 void AFPSImpactFX::Play(UWorld* World, const FHitResult& Hit, UStaticMesh* SparkMesh, UMaterialInterface* SparkMaterial)
@@ -91,7 +91,7 @@ void AFPSImpactFX::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	Age += DeltaSeconds;
-	const float Fade = FMath::Clamp(1.f - Age / Lifetime, 0.f, 1.f);
+	const float Fade = FMath::Clamp(1.f - Age / ImpactLifetime, 0.f, 1.f);
 	if (Flash)
 	{
 		Flash->SetIntensity(1800.f * FMath::Square(FMath::Clamp(1.f - Age / 0.08f, 0.f, 1.f)));

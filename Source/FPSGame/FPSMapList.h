@@ -10,7 +10,7 @@ struct FFPSMapEntry
 {
 	GENERATED_BODY()
 
-	// Package path, e.g. /Game/Maps/TestMap.
+	// Package path, e.g. /Game/Maps/Asosiy.
 	UPROPERTY(Config)
 	FString Path;
 
@@ -20,7 +20,7 @@ struct FFPSMapEntry
 };
 
 // Maps the host can choose in the start menu, in order (the first is selected by default).
-// Config/DefaultGame.ini, [/Script/FPSGame.FPSMapList]:  +Maps=(Path="/Game/Maps/TestMap",Name="Arena")
+// Config/DefaultGame.ini, [/Script/FPSGame.FPSMapList]:  +Maps=(Path="/Game/Maps/Asosiy",Name="Arena")
 // A new map also needs +MapsToCook in [/Script/UnrealEd.ProjectPackagingSettings] to be in packaged builds.
 UCLASS(Config = Game)
 class FPSGAME_API UFPSMapList : public UObject
